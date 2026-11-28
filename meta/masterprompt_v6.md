@@ -1419,3 +1419,39 @@ Eigene offene Rifts darf ihr Besitzer im freien HQ per `resolve_rifts(ids)`
 endgültig und idempotent ans ITI abgeben: kein Wurf, keine Kosten oder weitere
 Folge. Fremde/aktive Rifts bleiben geschützt. Innerhalb eines Einsatzes kein
 Cross-Chat-Split; Gruppenwechsel erst nach HQ-Abschluss mit persönlichen Saves.
+
+## Verbindlicher Arena-Abschluss-/Export-Vertrag
+
+Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
+(`gameplay/kampagnenstruktur.md` §Arena-Modus/§Arena-Ökonomie-Regeln)
+**verbindlich**, auch ohne zusätzlichen RAG-Treffer im jeweiligen Turn:
+
+- **Run ≠ Match ≠ Karriere:** Ein gewonnener BO3-Run (2:0 oder 2:1) erhöht
+  `arena.rewarded_runs_this_contract` um genau **+1** (nie +2) und zählt als
+  genau **ein** Missionsäquivalent. `arena.wins_player`/`wins_opponent` sind
+  der **Serienstand** der laufenden Serie (0-2/3, pro Run auf 0 zurückgesetzt) -
+  **kein** Karriere-Summenzähler; ein persönlicher Altsieg hebt den
+  gemeinsamen Serienstand nicht künstlich an. `arena.streak` ist der
+  getrennte Serien-Streak.
+- **First-Win pro Tier:** `arena.first_wins` nutzt ausschließlich die
+  kanonischen Schlüssel `tier1`…`tier5` (3 Bonusslots/Tier), unabhängig vom
+  Gegnernamen. `defeated_types[]` bleibt separat pro Fraktion+Tier.
+  First-Win hat Vorrang vor dem Repeat-Malus. Unklare Alt-Labels bleiben
+  unangetastet - keine geratene Migration, keine Nullsetzung, kein
+  Zusatzbonus.
+- **`previous_mode`-Domäne:** `arena.previous_mode` ∈
+  `{preserve, trigger, mixed}` oder leer - **niemals** eine Teamgröße
+  (`duo`/`squad`/o. Ä.). Bei erfolgreichem Exit (`arenaExit()`) ist der
+  Merker geleert; ein Wert außerhalb der Domäne wird beim Restore nicht
+  übernommen (Fallback `mixed`).
+- **Gebühr:** `250 + 1 %` des Ausgangs-Gruppenvermögens, flach - keine
+  gestaffelte Mehrfachrate. Bezahlt vom Initiator-Wallet, einmalig pro Run.
+- **Rewards:** genau ein Missionsäquivalent pro gewonnenem Run, genau eine
+  Levelwahl pro neu erreichter Stufe (`level_history`), **kein** Px-,
+  Rift-Seed- oder Research-Zuwachs in der Arena, Zwischenrunden-Reset von
+  LP/Munition/Effekten bleibt Pflicht.
+
+Dieser Vertrag ersetzt **kein** Modul und baut **keinen** neuen
+Arena-Zustandsautomaten - er bindet die obigen Invarianten verbindlich an
+jeden Abschluss/Export, unabhängig davon, ob die SSOT im selben Turn per
+RAG getroffen wurde.

@@ -1962,10 +1962,14 @@ Visoreinblendungen nur als dünne Linien; sobald das Tor in die Combat-Zone
 öffnet, "setzen" sich MR-Waffen und Fahrzeuge sauber auf die realen Rigs.
 
 1. **Eintritt:** Der Arenabesuch kostet **250 CU plus 1 % des Gruppenvermögens**
-   (Summe aller Wallets). Kodex zieht den Betrag aus dem **Wallet des
-   eintretenden Charakters** (`characters[].wallet`); reicht das Wallet nicht,
-   ist der Eintritt gesperrt (vorher per CU-Übergabe zusammenlegen). Legacy-
-   `economy.*` bleibt reiner Importpfad.
+   (Summe aller Wallets). Das ist eine **einzige flache Formel** (`250 + 1 % ×
+   Gruppenvermögen`) - **keine** nach Vermögenshöhe gestaffelte Mehrfachrate
+   (1 %/2 %/3 % o. Ä.) und nicht zu verwechseln mit dem weiter unten
+   beschriebenen Gegner-Tier-Multiplikator der **Belohnungsformel** (der
+   bemisst CU-**Rewards**, nicht die Eintritts-**Gebühr**). Kodex zieht den
+   Betrag aus dem **Wallet des eintretenden Charakters** (`characters[].wallet`);
+   reicht das Wallet nicht, ist der Eintritt gesperrt (vorher per CU-Übergabe
+   zusammenlegen). Legacy-`economy.*` bleibt reiner Importpfad.
    Vor dem Start legen die Teilnehmenden ihre gewünschte Teamgröße fest.
 2. **Szenario-Setup:** Kodex zieht das Arenenszenario aus
    `kreative-generatoren-missionen.md#missions-generator` und beschreibt die
@@ -2012,10 +2016,19 @@ auch HQ-Szenen den Standard-Kernschutz führen.
 
 **Mode-Reset nach Arena-Exit:** Beim Start setzt `arenaStart()` den
 Kampagnenmodus temporär auf `pvp` und merkt den alten Wert in
-`arena.previous_mode`. Beim Verlassen stellt `arenaEnd()` den
-Ursprungsmodus (`preserve`/`trigger`/`mixed`) wieder her und leert
-`arena.previous_mode`. Fehlt `previous_mode` (z. B. bei Legacy-Saves), fällt
-der Reset auf `mixed` zurück. Arena ist **kein** dauerhafter Kampagnenmodus.
+`arena.previous_mode`. Beim Verlassen stellt `arenaExit()` (Runtime-Helfer,
+vormals in dieser Doku fälschlich `arenaEnd()` genannt) den Ursprungsmodus
+wieder her und leert `arena.previous_mode`.
+
+`arena.previous_mode` speichert ausschließlich den **vorherigen
+Kampagnenmodus** und ist eine geschlossene Domäne:
+`preserve` | `trigger` | `mixed` oder leer (geleert nach erfolgreichem
+Exit) — **niemals** eine Teamgröße oder Gruppenform (`duo`/`squad`/o. Ä.).
+Ein Wert außerhalb dieser Domäne (z. B. aus einem fehlerhaften Legacy-/
+SL-Export) gilt als ungültig und wird beim Restore **nicht** übernommen;
+der Reset fällt dann - wie bei fehlendem `previous_mode` (z. B. bei
+Legacy-Saves) - auf `mixed` zurück. Arena ist **kein** dauerhafter
+Kampagnenmodus.
 
 Die PvP-Arena eignet sich als vollwertiger Karrierepfad, um Kampffertigkeiten zu testen oder Rivalitäten
 zwischen Fraktionen auszutragen, ohne die Zeitlinie zu gefährden. Das
@@ -2087,6 +2100,62 @@ Arena-CU = Basis-CU × Gegner-Tier-Multiplikator
 Die Basis-CU richten sich nach dem Durchschnittslevel der Spielenden
 (analog zur regulären CU-Formel).
 
+**Rewardbasis, Einheit und SL-Ermessen (verbindlich):**
+
+- **Basis:** Die Belohnungsformel (Basis-CU × Gegner-Tier-Multiplikator,
+  inkl. First-Win/Diminishing) greift **pro gewonnenem Match** innerhalb
+  der laufenden BO3-Serie - nicht erst einmalig pro ganzer Serie. Das
+  separate, serien-granulare Maß ist `rewarded_runs_this_contract`
+  (ein belohnter Run = eine gewonnene Serie, s. §Match, Run und Karriere)
+  und läuft **zusätzlich**, nicht alternativ.
+- **Einheit:** CU/XP/Ruf werden **pro teilnehmender Person** verbucht
+  (`characters[].xp`, figurgebundenes Wallet). Bis zum Cashout laufen die
+  Beträge über den **einen gemeinsamen** `arena.pending_rewards`-Topf der
+  Gruppe; erst beim Cashout wird in persönliche Karrierewerte verbucht
+  (s. §PvP-only Progression unten) - kein stiller Gruppen-Gesamttopf danach.
+- **SL-Ermessen und seine Grenze:** Der konkrete CU-Betrag pro Level/Tier
+  folgt der bestehenden regulären CU-Formel (s. o.) - dort hat die SL
+  üblichen Ermessensspielraum (z. B. bei Schwierigkeit/Szenario). Ein in
+  einem konkreten Lauf situativ gewählter fester Betrag (z. B. eine runde
+  Zahl CU je Match und Person) ist ein **historisches SL-Ermessen für
+  diesen einen Lauf**, keine neue globale Norm und kein Präzedenzfall für
+  künftige Läufe. Eine neue **globale** Balanceformel braucht eine explizit
+  gekennzeichnete Produktentscheidung (PR), keine stille Ableitung aus
+  einem einzelnen gespielten Beispiel.
+
+#### Match, Run und Karriere {#arena-match-run-karriere}
+
+Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
+
+- **Match:** ein einzelner gewonnener/verlorener Showdown (ein Sieg oder
+  eine Niederlage innerhalb der laufenden BO3-Serie).
+- **Run:** die **ganze BO3-Serie**. Ein Run endet, sobald eine Seite 2:0
+  oder 2:1 steht. Ein abgeschlossener, **belohnter** Run verbraucht **genau
+  einen** Slot von `arena.rewarded_runs_this_contract` (`+= 1`, nie `+= 2`)
+  und zählt als **genau ein** Missionsäquivalent - unabhängig davon, ob die
+  Serie 2:0 oder 2:1 ausging.
+- **Cashout:** die Entscheidung, Pending-Rewards nach einem gewonnenen Run
+  sicher zu banken (Alternative: Push in eine weitere Serie, siehe
+  Showdown-Regel oben).
+- **Karrierewerte:** dauerhafte, über Runs hinweg akkumulierte Figurenwerte
+  (`characters[].xp`, Arena-Ruf/Ladder, `arena.banked_rewards`). Diese
+  summieren sich; sie sind **nicht** dasselbe Feld wie der Serienstand.
+
+Daraus folgt für die Persistenzfelder:
+
+- `arena.wins_player`/`arena.wins_opponent` sind der **Serienstand** der
+  gerade laufenden oder zuletzt abgeschlossenen Serie (0-2/3). Sie werden
+  **pro Run auf 0 zurückgesetzt** und sind **kein** Karriere-Summenzähler.
+  Ein persönlicher Altsieg einer einzelnen Figur darf den gemeinsamen,
+  geteilten Serienstand der aktuellen Gruppe nicht künstlich erhöhen (z. B.
+  auf 3:0) - der Serienstand gehört der laufenden Serie, nicht der
+  Einzelfigur-Historie.
+- `arena.streak` ist der **Serien-Streak** (Folge gewonnener Runs in Folge),
+  getrennt von Matchzählern und von Karrieresummen. Beim Auswerten eines
+  Runs **nicht blind alle drei Werte** (Serienstand, Streak,
+  Karriere-Summe) **auf denselben Wert setzen** - jedes Feld hat seine
+  eigene Semantik und eigene Reset-Regel.
+
 #### Anti-Grinding: Cooldown
 
 Anti-Grind läuft über **Arena-Contracts/Season-Fenster**, nicht über `campaign.episode`.
@@ -2117,7 +2186,11 @@ Paradoxon-/Rift-Ökonomie:
 - Arena vergibt **nie** Px und **nie** Rift-Seeds.
 - Gebankte Cashouts vergeben **Training-XP als Herkunftslabel**, die beim Verbuchen
   als normales `characters[].xp` zählen, plus **Missionsäquivalent**
-  (1 erfolgreicher Contract-Cashout = 1 Missionsäquivalent).
+  (genau ein Missionsäquivalent pro belohntem Run = gewonnener, gebankter
+  BO3-Serie; s. §Match, Run und Karriere). Werden mehrere Serien gepusht und
+  erst am Ende gebankt, zählt jede gebankte Serie als eigenes
+  Missionsäquivalent; ein Cashout-Event kann also mehrere Missionsäquivalente
+  buchen.
 - Level-Ups laufen über dieselbe Pflichtlogik wie überall:
   genau eine Wahl pro neuem Level und persistenter Eintrag in `level_history`.
 - Arena-Cashouts dürfen CU, Arena-Ruf, Training-XP und Ladder-Fortschritt vergeben;
@@ -2143,7 +2216,29 @@ return reward;
 
 Die **ersten 3 Arena-Siege pro Gegner-Tier** gewähren einen einmaligen
 Bonus von **+50 % CU** auf die reguläre Belohnung. Kodex speichert
-abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3).
+abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3) - der
+First-Win-Zähler hängt **am Tier**, nicht am Gegnernamen/-typ.
+`defeated_types[]` (Diminishing Returns, s. o.) bleibt separat **pro
+Fraktion+Tier** geführt; beide Zähler sind unabhängige Felder mit
+unterschiedlicher Schlüsselung.
+
+**Kanonische Tier-Schlüssel:** `arena.first_wins` wird ausschließlich mit
+den Schlüsseln `tier1`, `tier2`, `tier3`, `tier4`, `tier5` geführt (passend
+zu den 5 Gegner-Tiers der Belohnungsformel oben). Eine neue
+Gegner**bezeichnung** innerhalb desselben Tiers (z. B. ein anderer
+Simulanten-Typ bei gleichem Tier) erzeugt **keine** zusätzlichen
+First-Win-Slots - der Schlüssel ist der Tier, nicht der Name.
+
+**Legacy-Labels:** Ältere Saves können First-Win-Zähler noch unter
+freien/alten Bezeichnungen führen (z. B. einen Namen statt `tierN`). Diese
+Daten bleiben erhalten und werden **nicht automatisch** auf einen
+kanonischen `tierN`-Schlüssel migriert oder fusioniert - eine aus dem Namen
+**erratene** Tierzuordnung ist keine verlässliche Grundlage. Ebenso **keine
+pauschale Nullsetzung** eines unklaren Altlabels und **kein** zusätzlicher
+Bonus "zur Sicherheit". Ist die Tierzuordnung eines Altlabels nicht
+eindeutig aus vorhandenen, strukturierten Daten (z. B. `defeated_types`
+desselben Kontexts) ableitbar, bleibt sie als **Unklarheit** stehen und
+wird so behandelt - nicht als entschiedener Fall.
 
 | Sieg Nr. (pro Tier) | Bonus      |
 | ------------------- | ---------- |
@@ -2152,9 +2247,12 @@ abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3).
 
 > **Zusammenspiel:** Diminishing Returns und First-Win-Bonus laufen deterministisch:
 > 1) Basis-Reward nach Tier berechnen.
-> 2) Wenn für dieses Tier noch ein First-Win-Slot offen ist, gilt First-Win und
->    der Repeat-Malus wird ignoriert.
-> 3) Nur ohne First-Win greift der 50-%-Repeat-Malus bei bereits besiegtem Gegnertyp.
+> 2) Wenn für dieses Tier (kanonischer Schlüssel `tierN`) noch ein
+>    First-Win-Slot offen ist, hat First-Win **Vorrang**: der Repeat-Malus
+>    wird in diesem Fall vollständig ignoriert, auch wenn `defeated_types[]`
+>    denselben Gegnertyp bereits enthält.
+> 3) Nur wenn für dieses Tier **kein** First-Win-Slot mehr offen ist, greift
+>    der 50-%-Repeat-Malus bei bereits besiegtem Gegnertyp (`defeated_types[]`).
 > 4) Push-Multiplikator wird zuletzt auf **pending** Rewards angewandt.
 
 ## Chronopolis - Freier Infiltrationslauf

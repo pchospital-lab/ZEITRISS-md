@@ -279,10 +279,12 @@ const CHRONO_CATALOG = [
 ];
 
 const ARENA_BASE_FEE = 250;
+// Arena-Vertrag A4 (gameplay/kampagnenstruktur.md §Eintritt): einzige flache
+// Regel 250 + 1 % des Gruppenvermoegens - KEINE nach Vermoegenshoehe
+// gestaffelte Mehrfachrate. Vorher drei Brackets (1 %/2 %/3 %), was fuer
+// 6045 CU faelschlich 371 statt der beauftragten 310,45 ergab.
 const ARENA_FEE_BRACKETS = [
-  { limit: 1000, rate: 0.01 },
-  { limit: 4000, rate: 0.02 },
-  { limit: Infinity, rate: 0.03 }
+  { limit: Infinity, rate: 0.01 }
 ];
 
 const ARENA_TIER_RULES = [
@@ -6799,7 +6801,16 @@ function getArenaFee(currency = 0){
     fee += taxable * bracket.rate;
     remaining -= taxable;
   }
-  return Math.floor(fee);
+  // Rundung (PR-Entscheidung, Arena-Vertrag A4): Math.round statt des
+  // frueheren Math.floor - konsistent mit normalize_primary_currency()/
+  // normalize_wallet_record() (Wallet-Betraege sind im gesamten
+  // Economy-Modell ganzzahlig per Math.round, nirgends per Math.floor
+  // begruendet). getArenaFee(6045) === 310 (250 + 1 % von 6045 = 310,45,
+  // gerundet 310) - die Vorgabe 310,45 ist exakt die Vor-Rundungs-
+  // Zwischengroesse; eine echte fraktionale CU-Persistenz gibt es in
+  // diesem Wallet-Modell nirgends (writeArenaCurrency() rundet den
+  // Restbetrag ohnehin ueber normalize_primary_currency()).
+  return Math.round(fee);
 }
 
 function arenaResume(){
@@ -7001,12 +7012,13 @@ function arenaExit(){
   arena.phase_strike_tax = 0;
   delete arena.policy_players;
   delete arena.started_episode;
-  const restoreMode = arena.previous_mode;
-  if (typeof restoreMode === 'string' && restoreMode.trim()){
-    state.campaign.mode = restoreMode;
-  } else {
-    state.campaign.mode = 'mixed';
-  }
+  // Arena-Vertrag A3: previous_mode ist NUR preserve/trigger/mixed (oder
+  // leer) - niemals eine Teamgroesse (z.B. 'duo' aus einem fehlerhaften
+  // Alt-/SL-Export). Dieselbe Normalisierung wie reset_arena_after_load(),
+  // damit ein ungueltiger Wert nicht unnormalisiert als Kampagnenmodus
+  // restauriert wird.
+  const restoreModeRaw = typeof arena.previous_mode === 'string' ? arena.previous_mode.trim().toLowerCase() : '';
+  state.campaign.mode = ['preserve', 'trigger', 'mixed'].includes(restoreModeRaw) ? restoreModeRaw : 'mixed';
   delete arena.previous_mode;
   ensure_runtime_flags().arena_active = false;
   apply_arena_rules();
