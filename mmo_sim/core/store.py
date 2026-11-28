@@ -451,6 +451,7 @@ def create_table_from_offer_log(
                     from .recovery_ops import (
                         RecoveryExclusivityUnavailableError,
                         _SharedWriterExclusivity,
+                        discard_candidate_hard_identity_match,
                         discard_recovery_blocking_reason,
                         discard_recovery_fresh_decision_confirmed,
                     )
@@ -532,6 +533,55 @@ def create_table_from_offer_log(
                                             "Resume, keine neue Generation."
                                         ),
                                     )
+                                # R11-Nachzug (B2-Rest 2, AUFTRAG-UND-ABNAHME.md
+                                # §3, B2-CRITIC.md §4): dieser Zweig zog bisher
+                                # NUR `fresh_existing.leader -> chrononaut_ids`
+                                # + dessen Lock -- KEINE harte Identitaet gegen
+                                # die ECHTEN, bei DIESEM Aufruf tatsaechlich
+                                # uebergebenen Caller-Daten (`offer_log_events`/
+                                # `chrononaut_ids`, Funktionsparameter oben).
+                                # `Table.load` ist kein versteckter Validator --
+                                # es uebernimmt die Felder der gelesenen Datei
+                                # unbesehen, gleicht insbesondere NICHT gegen
+                                # den tatsaechlichen Aufrufer ab. Ein Lab-Host
+                                # ist nicht automatisch der Figuren-Owner des
+                                # ausgewaehlten Persona-Kandidaten. Derselbe
+                                # gemeinsame Helfer wie Window 1 (`ui/tui.py`s
+                                # `_discard_candidate_hard_identity_match`,
+                                # jetzt `core.recovery_ops.discard_candidate_
+                                # hard_identity_match`, keine Duplikat-
+                                # Teilmenge) wird HIER mit dem aus den ECHTEN
+                                # `offer_log_events` abgeleiteten Leader und
+                                # dessen Figur aus den ECHTEN `chrononaut_ids`
+                                # ausgewertet (NICHT aus `fresh_existing`
+                                # selbst -- sonst waere der Vergleich zirkulaer).
+                                # Operator-/Gruppenfaelle werden NICHT dem
+                                # Solo-Vertrag unterworfen (byte-genauer
+                                # Spiegel von `_discard_recovery_new_section_
+                                # work_present`s Operatorfilter): nur ein
+                                # eigener, bereits 'stopped' entschiedener
+                                # Solo-Verwurf (structural Vorbedingung dafuer,
+                                # dass dieser Entscheid je committet wurde)
+                                # erreicht diesen Pfad als Nicht-Operator.
+                                if (fresh_existing.operator_meta or {}).get("operator_id") is None:
+                                    reuse_owner = derive_group_and_leader(offer_log_events).leader
+                                    reuse_chrononaut_id = (
+                                        chrononaut_ids.get(reuse_owner) if reuse_owner is not None else None
+                                    )
+                                    if not discard_candidate_hard_identity_match(
+                                        fresh_existing, reuse_owner, reuse_chrononaut_id
+                                    ):
+                                        return None, GroupDerivation(
+                                            leader=fresh_existing.leader, members=list(fresh_existing.members),
+                                            dissenters={}, source_offer_id=None,
+                                            reason=(
+                                                f"Tisch {candidate_id!r}: die frische Kandidatenidentitaet "
+                                                "(Leader/Mitgliederkreis/Figurenzuordnung) stimmt nicht "
+                                                "eindeutig mit den tatsaechlichen Caller-Daten ueberein -- "
+                                                "geschuetzter Halt, kein Abschluss, kein Resume, keine neue "
+                                                "Generation."
+                                            ),
+                                        )
                                 # r5-Nachzug (General-Nachzug r5,
                                 # ZEITRISS-ALTAIR-DISCARD-RECOVERY-20261127-r5,
                                 # Fall `lockfree_window2_with_sent`): dieser
@@ -580,6 +630,54 @@ def create_table_from_offer_log(
                                             f"Tisch {candidate_id!r}: der bereits autorisierte Verwurf bleibt geschuetzt -- "
                                             "die Figur ist inzwischen regulaer an eine andere Bindung uebergegangen (kein "
                                             "Abschluss, keine Requestanlage; neue Bindung und bestehende Locks unangetastet)."
+                                        ),
+                                    )
+                                elif locked_table_id == candidate_id:
+                                    # R11-Nachzug (C1, AUFTRAG-UND-ABNAHME.md
+                                    # §2, C1-CRITIC.md §5): der Kommentar
+                                    # oben ("Der Lock ist in diesem Fenster
+                                    # bereits frei") gilt NUR fuer das
+                                    # tatsaechliche Window 2 (Absturz NACH
+                                    # `release_chrononaut`, VOR dem `closed`-
+                                    # Persist). Zeigt der frisch gelesene
+                                    # Lock noch auf GENAU diesen Alttisch, ist
+                                    # das Window 1 (Absturz VOR dem Finalizer,
+                                    # `_finalize_genuine_table_abort`) -- die
+                                    # Figur ist noch an diesen Tisch gebunden,
+                                    # KEIN `release_chrononaut` geschah je.
+                                    # Ein `closed`-Persist HIER wuerde einen
+                                    # geschlossenen Tisch mit weiterhin
+                                    # gebundener Figur erzeugen: normales
+                                    # Fortsetzen (`_resolve_bound_table_for_
+                                    # resume` lehnt `status != "active"` ab)
+                                    # UND Solo-Neustart (Lock-Gate bei neuer
+                                    # Anlage) blieben danach BEIDE blockiert
+                                    # (reproduziert in `c1_regular_followup_
+                                    # probe.py`). Zutreffender PROTECTED HOLD
+                                    # VOR `closed`: `active/stopped`, Lock,
+                                    # Current und Belege bleiben erhalten --
+                                    # KEIN Finalize, KEIN `closed`-Persist,
+                                    # KEIN Resume, KEINE Requestanlage, KEIN
+                                    # Lock-Release/-Reconstruct. Der regulaere
+                                    # Owner-Folgeweg (frische Session, normales
+                                    # Fortsetzen, nach `lab.release()`) erreicht
+                                    # danach die bestehende autorisierte
+                                    # Window-1-Recovery unveraendert ueber
+                                    # `_follow_through_authorized_discard` ->
+                                    # `_finalize_genuine_table_abort`. KEIN
+                                    # universeller Finalizer, KEINE zusaetzliche
+                                    # Locklöschung, KEIN Auto-Close beliebiger
+                                    # stopped-Tische, KEIN PID-Bypass.
+                                    return None, GroupDerivation(
+                                        leader=fresh_existing.leader, members=list(fresh_existing.members),
+                                        dissenters={}, source_offer_id=None,
+                                        reason=(
+                                            f"Tisch {candidate_id!r}: der bereits autorisierte Verwurf bleibt "
+                                            "geschuetzt -- die Figur ist weiterhin an GENAU diesen Tisch "
+                                            "gebunden (kein Abschluss hat die Bindung je freigegeben); "
+                                            "kein `closed`-Persist, kein Resume, keine neue Generation, "
+                                            "kein Lock-Release. Erreichbar ueber normales Fortsetzen nach "
+                                            "Freigabe der haltenden Sperre."
                                         ),
                                     )
                                 blocking_reason = discard_recovery_blocking_reason(

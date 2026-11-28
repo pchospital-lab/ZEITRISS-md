@@ -3265,17 +3265,18 @@ class TuiSession:
         geschuetzter Halt (Fall 3 der Vertragsmatrix), kein 'hier nicht
         zustaendig' (Fall 1) -- ein nacktes `_discard_candidate_identity_
         match`-False wuerde beide Faelle gleich behandeln und Fall 3
-        faelschlich in den normalen Resume durchfallen lassen."""
+        faelschlich in den normalen Resume durchfallen lassen.
+
+        R11-Nachzug (B2-Rest 2): die eigentliche Filterlogik lebt jetzt im
+        gemeinsamen `core.recovery_ops.discard_candidate_hard_identity_match`
+        (Window 2 `core/store.py`s `create_table_from_offer_log` ruft
+        denselben Helfer, keine Duplikat-Teilmenge mehr an zwei Stellen) --
+        byte-identisches Verhalten, nur der `self.run_dir is None`-Guard
+        (rein TUI-Session-spezifisch) bleibt hier."""
         if self.run_dir is None:
             return False
-        owner = self.participant_id
-        if table.leader != owner or list(table.members) != [owner]:
-            return False
-        if table.chrononaut_ids.get(owner) != chrononaut_id:
-            return False
-        if (table.operator_meta or {}).get("operator_id") is not None:
-            return False
-        return True
+        from ..core.recovery_ops import discard_candidate_hard_identity_match
+        return discard_candidate_hard_identity_match(table, self.participant_id, chrononaut_id)
 
     def _discard_candidate_identity_match(self, table, chrononaut_id: str) -> bool:
         """ZR-DISCARD-UNPLAYED-SOLO-20261126-NACHZUG (General-Befund N2/N3,

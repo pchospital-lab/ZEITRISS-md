@@ -1649,9 +1649,65 @@ def discard_recovery_fresh_decision_confirmed(run_dir, table_id: str) -> bool:
     bei defektem Record) ist ein geschuetzter Halt am Aufrufer, NIE ein
     stilles Weiterfinalisieren auf Basis des alten Vor-Guard-Reads. Reiner
     Lesepfad -- erwirbt selbst KEINE Exclusivity (wie
-    `discard_recovery_blocking_reason`)."""
+    `discard_recovery_blocking_reason`).
+
+    R11-Nachzug (B2-Rest 1, AUFTRAG-UND-ABNAHME.md §3, B2-CRITIC.md §3): ein
+    lesbarer Dict mit bloss `decision=="stopped"` ist KEINE Recordbindung --
+    `read_table_decision` validiert weder `schema` noch `record["table_id"]`
+    (Fail-safe gibt bei defektem Record `{"decision":"unknown"}` zurueck,
+    das faellt bereits oben durch). Der tatsaechliche Erzeuger (`admission.
+    try_commit_table_decision`, von BEIDEN legitimen Produzenten verwendet --
+    `ui/tui.py:3696` Solo-Verwurf UND `table_admission.request_table_stop`
+    Betreiber-Stop) schreibt IMMER `schema:"table-decision/1"` UND
+    `table_id==table_id`. Ein Record, der zwar `decision=="stopped"` zeigt,
+    aber nicht ueber diesen Erzeuger fuer GENAU dieses Ziel entstand (falsches
+    Schema oder abweichende `table_id`, z.B. Fremd-/Fehlzuordnung), ist KEINE
+    gueltige Zielbindung -- geschuetzter Halt, kein stilles Weiterfinalisieren.
+    Beide legitimen Produzenten erfuellen diese zusaetzliche Pruefung bereits
+    identisch (derselbe gemeinsame `try_commit_table_decision`-Erzeuger) --
+    KEINE neue Einschraenkung fuer Operator-Stops, nur eine schaerfere
+    Bewertung des bereits gelesenen Records. `read_table_decision` selbst
+    bleibt fuer andere Aufrufer unveraendert (keine globale Umdeutung)."""
     decision = read_table_decision(run_dir, table_id)
-    return decision is not None and decision.get("decision") == "stopped"
+    if decision is None or decision.get("decision") != "stopped":
+        return False
+    return decision.get("schema") == "table-decision/1" and decision.get("table_id") == table_id
+
+
+def discard_candidate_hard_identity_match(table, owner_persona_key: str | None, chrononaut_id) -> bool:
+    """R11-Nachzug (B2-Rest 2, AUFTRAG-UND-ABNAHME.md §3, B2-CRITIC.md §4):
+    gemeinsamer harter Identitaets-Scope-Filter fuer BEIDE Recovery-Fenster,
+    aus `ui/tui.py`s `_discard_candidate_hard_identity_match` extrahiert
+    (dort bisher Window-1-exklusiv; Window 2 `core/store.py`s `create_table_
+    from_offer_log` zog bisher NUR `fresh.leader -> chrononaut_ids` + dessen
+    Lock -- KEINE harte Identitaet gegen die ECHTEN Caller-Daten, s.
+    Critic-Befund). Reiner Identitaets-Scope-Filter (Leader/einziges
+    Mitglied/Chrononaut-Match/kein Betreiber), OHNE jede Lock-ZUSTANDS-
+    Pruefung -- byte-identische Bedeutung wie zuvor an Window 1, jetzt
+    gemeinsamer Pfad statt Duplikat-Teilmenge an zwei Stellen.
+
+    `owner_persona_key`/`chrononaut_id` sind die ECHTEN, vom jeweiligen
+    Aufrufer unabhaengig von `table` ermittelten Caller-Daten (Window 1:
+    `self.participant_id`/der aufgeloeste `chrononaut_id` der Resume-Karte;
+    Window 2: der aus den tatsaechlich uebergebenen `offer_log_events`
+    abgeleitete Leader UND dessen Figur aus den tatsaechlich uebergebenen
+    `chrononaut_ids` -- NICHT aus `table` selbst abgeleitet, sonst waere der
+    Vergleich zirkulaer und bestaetigte nur sich selbst). `table` ist der
+    FRISCH (innerhalb der gehaltenen Exclusivity) geladene Kandidat. Gibt
+    `False`, wenn Leader/Mitgliederkreis/Figurenzuordnung nicht auf GENAU
+    diesen einen Owner passen, der Owner unbekannt ist (`None`), oder der
+    Tisch einen Betreiber trägt (Operator-/Gruppenfaelle werden NICHT dem
+    Solo-Vertrag unterworfen -- deren Aufrufer ruft diese Funktion gar nicht
+    erst auf, s. dortige Aufrufstelle)."""
+    if owner_persona_key is None:
+        return False
+    if table.leader != owner_persona_key or list(table.members) != [owner_persona_key]:
+        return False
+    if table.chrononaut_ids.get(owner_persona_key) != chrononaut_id:
+        return False
+    if (table.operator_meta or {}).get("operator_id") is not None:
+        return False
+    return True
 
 
 def _discard_recovery_new_section_work_present(run_dir, table) -> bool:

@@ -3383,14 +3383,14 @@ def test_r10_b2_window2_new_section_work_after_crash_is_protected_halt_clean_con
 
 
 def test_r10_c1_genuine_own_lab_caller_not_misdiagnosed_as_foreign_writer():
-    """R10-Nachzug (C1-Rest, AUFTRAG-UND-ABNAHME.md §3, belegt durch
-    `probes/c1_regular_caller_probe.py`/`C1-CRITIC.md`): derselbe reale
-    Kandidatenweg `lab/cli.py lab.start()` -> `catchup.run_catch_up` ->
-    `lobby_flow... create_table_from_offer_log` (stopped-Recovery) mit
-    GENUINE noch gehaltenem LabRunner-flock -- hier als dokumentierte
-    Same-Process-Ausnahme (wie `test_i2_solo_play_blocked_when_lab_
-    budget_exhausted`), kein zweiter OS-Prozess noetig, weil DIESER
-    Prozess selbst den echten Lab-flock haelt.
+    """R10/R11-Nachzug (C1-Rest, AUFTRAG-UND-ABNAHME.md §2, belegt durch
+    `probes/c1_regular_caller_probe.py`/`c1_regular_followup_probe.py`/
+    `C1-CRITIC.md`): derselbe reale Kandidatenweg `lab/cli.py lab.start()`
+    -> `catchup.run_catch_up` -> `lobby_flow... create_table_from_offer_log`
+    (stopped-Recovery) mit GENUINE noch gehaltenem LabRunner-flock -- hier
+    als dokumentierte Same-Process-Ausnahme (wie `test_i2_solo_play_
+    blocked_when_lab_budget_exhausted`), kein zweiter OS-Prozess noetig,
+    weil DIESER Prozess selbst den echten Lab-flock haelt.
 
     RED ohne R10-FIX: der stopped-Reuse-Zweig (`store.py` ~Z.457) erwirbt
     `_SharedWriterExclusivity` bisher UNBEDINGT -- ein zweiter `os.open`+
@@ -3398,14 +3398,32 @@ def test_r10_c1_genuine_own_lab_caller_not_misdiagnosed_as_foreign_writer():
     schlaegt auch im EIGENEN Prozess fehl, solange die erste fd (die des
     LabRunner) den Lock noch haelt (`fcntl.flock` ist PRO offener
     Dateibeschreibung, NICHT pro Prozess) -- Selbst-Fehldiagnose "anderer
-    aktiver Schreiber", der Tisch bleibt faelschlich `active`. Nach Fix:
-    `process_holds_lab_lock` erkennt den echten Eigenbesitz (dasselbe
+    aktiver Schreiber", der Tisch bleibt faelschlich `active`. `process_
+    holds_lab_lock` (R10) erkennt den echten Eigenbesitz (dasselbe
     In-Prozess-Register wie `tui.py:10772`), die Exklusivitaet wird NICHT
-    doppelt erworben -- der Tisch wird korrekt `closed`. Kein
-    `release_chrononaut` im Reuse-Erfolgszweig (store.py:~555) -- der
-    Chrononaut-Lock bleibt vertraglich unangetastet gehalten (C1-CRITIC.md
-    §4 'Keine blinde Abkuerzung': aus Eigenbesitz allein folgt keine
-    Freigabeberechtigung)."""
+    doppelt erworben.
+
+    KORRIGIERTE R11-Aussage (vorher FALSCH, C1-CRITIC.md §4/§5): R10 liess
+    danach ausschliesslich `fresh_existing.status = "closed"` persistieren,
+    OHNE zwischen den beiden moeglichen Crash-Fenstern zu unterscheiden --
+    diese Probe crasht VOR `_finalize_genuine_table_abort` (Window 1), die
+    Figur ist also WEITERHIN an GENAU diesen Tisch gebunden (KEIN
+    `release_chrononaut` geschah je). Die vorherige Fassung dieses Tests
+    verlangte `status_under_lab == "closed"` UND unveraenderte Lockbytes
+    UND `lobby_after.is_locked(char_id) == table_id` als Erfolg -- das
+    kodierte GENAU den inkonsistenten Endzustand (geschlossener Tisch MIT
+    weiterhin gebundener Altfigur) als 'gruen', ohne dessen Gameplay-Folge
+    (normales Fortsetzen UND Solo-Neustart blieben danach beide blockiert)
+    zu pruefen. Die jetzt korrekte Erwartung: der Store erkennt
+    `locked_table_id == candidate_id` (`core/store.py`s neuer `elif`-Zweig)
+    und haelt VOR `closed` mit einem PROTECTED HOLD -- Tisch bleibt
+    `active`, Entscheid bleibt `stopped`, Lock/Current bleiben BYTE-
+    UNVERAENDERT (kein Finalize, kein Resume, keine neue Generation, kein
+    Lock-Release/-Reconstruct). Erst eine FRISCHE Owner-Session erreicht
+    nach `lab.release()` ueber normales Fortsetzen die bestehende
+    autorisierte Window-1-Recovery (`_follow_through_authorized_discard` ->
+    `_finalize_genuine_table_abort`) und schliesst dann korrekt + gibt die
+    eigene alte Bindung frei (s. Teil 2 dieses Tests unten)."""
     from mmo_sim.core import catchup
     from mmo_sim.lab.runner import LabBudget, LabRunner, process_holds_lab_lock
 
@@ -3460,11 +3478,12 @@ def test_r10_c1_genuine_own_lab_caller_not_misdiagnosed_as_foreign_writer():
         lab.start()
         during_start = process_holds_lab_lock(run_dir)
         try:
-            catchup.run_catch_up(
+            report = catchup.run_catch_up(
                 session, selected={persona}, current_table_members=set(),
                 target=1, max_windows=1, idle_safety_cap=1,
             )
             status_under_lab = core_store.Table.load(run_dir, table_id).status
+            decision_under_lab = core_admission.read_table_decision(run_dir, table_id)
             locks_unchanged = before_locks == (run_dir / "locks.json").read_bytes()
             current_unchanged = before_current == _current_save_bytes(run_dir, persona)
         finally:
@@ -3472,18 +3491,231 @@ def test_r10_c1_genuine_own_lab_caller_not_misdiagnosed_as_foreign_writer():
         after_release = process_holds_lab_lock(run_dir)
 
         assert (before_start, during_start, after_release) == (False, True, False)
-        assert status_under_lab == "closed", (
-            "R10-C1-Fix: der EIGENE, genuine gehaltene Lab-flock darf den stopped-Reuse-Zweig "
-            "nicht als Fremdwriter fehldiagnostizieren -- der laengst entschiedene Abschnitt muss "
-            "unter der bereits gehaltenen Grenze korrekt abgeschlossen werden.", status_under_lab,
+        # R11-Fix: kein Selbst-Fehldiagnose "anderer aktiver Schreiber" (das
+        # waere die VOR-R10-Regression) UND kein blindes `closed` trotz
+        # weiterhin gebundener Altfigur (das war die R10-FALSCH-Aussage,
+        # oben korrigiert) -- der PROTECTED HOLD laesst den Tisch
+        # UNVERAENDERT `active`, der Entscheid bleibt `stopped`.
+        assert status_under_lab == "active", (
+            "R11-C1-Fix: aus Eigenbesitz des Lab-flocks allein folgt KEINE Freigabeberechtigung -- "
+            "die Figur ist noch an GENAU diesen Tisch gebunden (Crash vor dem Finalizer), der "
+            "Store muss VOR jedem `closed`-Persist mit einem PROTECTED HOLD anhalten (Tisch bleibt "
+            "`active`), NICHT den inkonsistenten Endzustand `closed`+Altbindung erzeugen.",
+            status_under_lab,
         )
-        assert locks_unchanged, "Reuse-Erfolgszweig fuehrt KEIN release_chrononaut aus -- Lockbytes unveraendert."
+        assert decision_under_lab is not None and decision_under_lab["decision"] == "stopped"
+        assert not any("aktiver Schreiber" in n for n in report.notes), report.notes
+        assert any(
+            "GENAU diesen Tisch gebunden" in n for n in report.notes
+        ), ("Der echte Caller (Lobby-Initiative) muss die praezise Store-Haltbegruendung sehen, "
+            "kein generischer Text (lobby_flow.py-Begruendungstransport).", report.notes)
+        assert locks_unchanged, "PROTECTED HOLD fuehrt KEIN release_chrononaut aus -- Lockbytes unveraendert."
         assert current_unchanged
         assert gm.calls == owner_gm.calls == 0 and not persona_calls
         lobby_after = core_store.Lobby(run_dir, table_size_policy=ZeitrissTableSizePolicy())
         assert lobby_after.is_locked(char_id) == table_id, (
-            "Der Chrononaut-Lock bleibt beim Reuse-Erfolgszweig unangetastet gehalten (kein "
+            "Der Chrononaut-Lock bleibt beim PROTECTED HOLD unangetastet gehalten (kein "
             "release_chrononaut) -- aus Eigenbesitz allein folgt keine Freigabeberechtigung."
+        )
+
+        # R11-Nachzug (Pflicht-Regression, AUFTRAG-UND-ABNAHME.md §2
+        # 'Dauerhafte Regression'): die alte Fassung dieses Tests brach
+        # genau HIER ab und behandelte den Zustand oben als fertig. Der
+        # tatsaechliche Vertrag fordert den regulaeren Owner-Folgeweg:
+        # NACH `lab.release()` (bereits oben geschehen) muss eine FRISCHE
+        # Owner-Session ueber normales Fortsetzen die bestehende
+        # autorisierte Window-1-Recovery erreichen und korrekt schliessen +
+        # die eigene alte Bindung freigeben -- kein Handedit, kein
+        # vorgeschalteter Finalizer, kein Produkt-Mocking am Reader.
+        followup_printed: list[str] = []
+        followup_session, followup_gm = _fresh_session(
+            run_dir, states_dir, onboarding_dir, catalog_dir, persona, [], followup_printed,
+        )
+        followup_session._cmd_menu_fortsetzen()
+        assert followup_gm.calls == 0, "Reines Nachziehen des bereits gewonnenen Verwurfs -- kein Modellcall."
+        assert core_store.Table.load(run_dir, table_id).status == "closed", (
+            "Normaler Owner-Folgeweg nach Freigabe der Lab-Sperre muss die bestehende autorisierte "
+            "Window-1-Recovery erreichen und den Alttisch korrekt schliessen."
+        )
+        lobby_final = core_store.Lobby(run_dir, table_size_policy=ZeitrissTableSizePolicy())
+        assert lobby_final.is_locked(char_id) is None, (
+            "Der regulaere Folgeweg muss die eigene alte Figurenbindung ueber den bestehenden "
+            "Finalizer (`_finalize_genuine_table_abort` -> `release_chrononaut`) freigeben."
+        )
+
+
+def test_r11_b2_decision_record_without_schema_or_target_binding_holds_window2():
+    """R11-Nachzug (B2-Rest 1, AUFTRAG-UND-ABNAHME.md §3, B2-CRITIC.md §3):
+    `discard_recovery_fresh_decision_confirmed` bestaetigte bisher NUR
+    `decision.get('decision')=='stopped'` -- `read_table_decision` prueft
+    weder `schema` noch `record['table_id']`. Ein lesbarer Dict mit bloss
+    diesem String ist nach Vertrag KEINE Recordbindung.
+
+    Baut ueber den echten Produktweg (`_cmd_local_round`/`_cmd_menu_
+    fortsetzen` mit Crash-Injektion vor dem Finalizer, wie die C1-Probe
+    oben) einen genuine 'stopped' entschiedenen Alttisch, loest dann ueber
+    den bestehenden `Lobby.release_chrononaut` (echte Produktfunktion, KEIN
+    Handedit) den Chrononaut-Lock -- das ist die tatsaechliche Window-2-
+    Form (Absturz NACH `release_chrononaut`, VOR dem `closed`-Persist, s.
+    Funktions-Docstring in `store.py`). ERSETZT danach das Rohbytes-
+    Decision-Record bewusst durch eine KUeNSTLICHE Negativfixtur (fehlendes
+    `schema`) -- KEIN normaler Writer erzeugt das je; ehrlich als
+    synthetische Fixtur markiert, kein Handedit an Live-/geschuetzten
+    Daten (eigener temporaerer Testbaum). Ruft Window 2
+    (`core.store.create_table_from_offer_log`) direkt auf: dieser Record
+    darf NICHT als gueltige Zielbindung akzeptiert werden -- geschuetzter
+    Halt statt stillem Weiterfinalisieren. Der echte, korrekt gebundene
+    Record bleibt im selben Durchlauf funktional (Kontrollfall, keine
+    globale Umdeutung des toleranten `read_table_decision`-Readers)."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        run_dir, states_dir, onboarding_dir, catalog_dir = _make_env(root)
+        pid, char_id = "ownerrb1", "CHR-RB1"
+        _register_owner(run_dir, states_dir, onboarding_dir, catalog_dir, pid, char_id)
+        table_id = _create_unplayed_solo_table(run_dir, states_dir, onboarding_dir, catalog_dir, pid)
+
+        printed: list[str] = []
+        session, _spy = _fresh_session(
+            run_dir, states_dir, onboarding_dir, catalog_dir, pid, ["2", "j"], printed,
+        )
+
+        def _crash(*a, **kw):
+            raise _InjectedCrash("r11-b2-record: nach echtem stopped-Commit, vor Finalize")
+
+        interrupted = False
+        try:
+            with patch.object(session, "_finalize_genuine_table_abort", _crash):
+                session._cmd_menu_fortsetzen()
+        except _InjectedCrash:
+            interrupted = True
+        assert interrupted, "Crash-Injektion hat nicht gegriffen -- Testaufbau defekt."
+
+        decision_path = core_admission._table_decision_path(run_dir, table_id)
+        genuine_decision_bytes = decision_path.read_bytes()
+        genuine_decision = json.loads(genuine_decision_bytes)
+        assert genuine_decision.get("schema") == "table-decision/1" and genuine_decision.get("table_id") == table_id
+
+        table = core_store.Table.load(run_dir, table_id)
+        offer_log_events = list(table.operator_meta.get("offer_log") or [])
+        chrononaut_ids = {pid: char_id}
+        lobby = core_store.Lobby(run_dir, table_size_policy=ZeitrissTableSizePolicy())
+        # Echte Window-2-Form herstellen (Absturz NACH release_chrononaut,
+        # VOR closed-Persist) -- echte Produktfunktion, kein Handedit.
+        lobby.release_chrononaut(char_id, table_id)
+        assert lobby.is_locked(char_id) is None
+
+        # KUeNSTLICHE Negativfixtur: lesbarer Dict mit bloss 'stopped',
+        # OHNE Schema -- so erzeugt KEIN echter Writer einen Record.
+        decision_path.write_text(json.dumps({"decision": "stopped"}), encoding="utf-8")
+        result_table, _derivation = core_store.create_table_from_offer_log(
+            lobby, table_id, offer_log_events, chrononaut_ids,
+        )
+        assert result_table is None, "Record ohne Schema/Zielbindung darf NICHT weiterfinalisiert werden."
+        assert core_store.Table.load(run_dir, table_id).status == "active"
+
+        # KUeNSTLICHE Negativfixtur 2 (zweite Haelfte der Zielbindung,
+        # unabhaengiger Critic R11 §7 Beob.2): Schema KORREKT, aber
+        # `table_id` zeigt auf einen FREMDEN Tisch -- so entsteht ueber den
+        # echten Erzeuger (`try_commit_table_decision` schreibt IMMER die
+        # EIGENE `table_id`) nie ein Record; ehrlich synthetisch. Der
+        # schema-Check allein wuerde das durchlassen, erst der
+        # `table_id == table_id`-Teil der Bindung haelt. Muss ebenfalls
+        # geschuetzter Halt sein, nicht stilles Weiterfinalisieren.
+        decision_path.write_text(
+            json.dumps({"schema": "table-decision/1", "decision": "stopped", "table_id": "fremd-tisch-xyz", "ts": 0.0}),
+            encoding="utf-8",
+        )
+        foreign_result, _foreign_derivation = core_store.create_table_from_offer_log(
+            lobby, table_id, offer_log_events, chrononaut_ids,
+        )
+        assert foreign_result is None, "Record mit fremder table_id ist KEINE gueltige Zielbindung -- geschuetzter Halt."
+        assert core_store.Table.load(run_dir, table_id).status == "active"
+
+        # Kontrollfall im selben Durchlauf: der echte, korrekt gebundene
+        # Record bleibt funktional. Der stopped-Reuse-Zweig liefert
+        # strukturell IMMER `None` am Rueckgabewert (die Mutation ist ein
+        # Dateiseiteneffekt, s. `create_table_from_offer_log`-Rueckgabe
+        # "wurde dauerhaft verworfen"-Pfad) -- die Wirkung wird deshalb
+        # ueber den frisch von Platte gelesenen Tischzustand geprueft.
+        decision_path.write_bytes(genuine_decision_bytes)
+        core_store.create_table_from_offer_log(
+            lobby, table_id, offer_log_events, chrononaut_ids,
+        )
+        assert core_store.Table.load(run_dir, table_id).status == "closed", (
+            "Der echte, korrekt gebundene Entscheid muss weiterhin finalisieren koennen -- "
+            "keine globale Umdeutung des toleranten Readers."
+        )
+
+
+def test_r11_b2_window2_fresh_candidate_identity_mismatch_holds_instead_of_closing():
+    """R11-Nachzug (B2-Rest 2, AUFTRAG-UND-ABNAHME.md §3, B2-CRITIC.md §4):
+    Window 2 (`core.store.create_table_from_offer_log`) zog bisher NUR
+    `fresh.leader -> chrononaut_ids` + dessen Lock -- KEINE harte Identitaet
+    gegen die ECHTEN, tatsaechlich uebergebenen Caller-Daten
+    (`offer_log_events`/`chrononaut_ids`). Ein Lab-Host ist nicht
+    automatisch der Figuren-Owner des ausgewaehlten Persona-Kandidaten.
+
+    Baut ueber den echten Produktweg einen genuine 'stopped' entschiedenen
+    Alttisch fuer Owner A, loest den Lock ueber `Lobby.release_chrononaut`
+    (echte Produktfunktion, kein Handedit) -- echte Window-2-Form. Ruft
+    Window 2 DANN mit den tatsaechlichen `offer_log_events` von A (Leader
+    bleibt korrekt A), aber mit einer ABWEICHENDEN Figur fuer A auf (einer
+    zweiten, echt registrierten Persona B's Chrononaut) -- simuliert einen
+    Caller, der behauptet, A sei mit der FALSCHEN Figur unterwegs
+    (Identitaets-/Figurenzuordnung widerspruechlich). Das darf NICHT
+    `closed` persistieren -- geschuetzter Halt. Der saubere, passende Fall
+    (korrekte eigene Figur) bleibt im selben Durchlauf funktional."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        run_dir, states_dir, onboarding_dir, catalog_dir = _make_env(root)
+        pid_a, char_a = "ownerrb2a", "CHR-RB2A"
+        pid_b, char_b = "ownerrb2b", "CHR-RB2B"
+        _register_owner(run_dir, states_dir, onboarding_dir, catalog_dir, pid_a, char_a)
+        _register_owner(run_dir, states_dir, onboarding_dir, catalog_dir, pid_b, char_b)
+        table_id = _create_unplayed_solo_table(run_dir, states_dir, onboarding_dir, catalog_dir, pid_a)
+
+        printed: list[str] = []
+        session, _spy = _fresh_session(
+            run_dir, states_dir, onboarding_dir, catalog_dir, pid_a, ["2", "j"], printed,
+        )
+
+        def _crash(*a, **kw):
+            raise _InjectedCrash("r11-b2-identity: nach echtem stopped-Commit, vor Finalize")
+
+        interrupted = False
+        try:
+            with patch.object(session, "_finalize_genuine_table_abort", _crash):
+                session._cmd_menu_fortsetzen()
+        except _InjectedCrash:
+            interrupted = True
+        assert interrupted, "Crash-Injektion hat nicht gegriffen -- Testaufbau defekt."
+
+        table = core_store.Table.load(run_dir, table_id)
+        assert table.leader == pid_a and list(table.members) == [pid_a]
+        offer_log_events = list(table.operator_meta.get("offer_log") or [])
+        lobby = core_store.Lobby(run_dir, table_size_policy=ZeitrissTableSizePolicy())
+        # Echte Window-2-Form herstellen (Absturz NACH release_chrononaut,
+        # VOR closed-Persist) -- echte Produktfunktion, kein Handedit.
+        lobby.release_chrononaut(char_a, table_id)
+        assert lobby.is_locked(char_a) is None
+
+        mismatched_result, _mismatched_derivation = core_store.create_table_from_offer_log(
+            lobby, table_id, offer_log_events, {pid_a: char_b},
+        )
+        assert mismatched_result is None, (
+            "Abweichende Figurenzuordnung (echte Caller-Daten widersprechen der frisch geladenen "
+            "Tischidentitaet) darf NICHT `closed` persistieren."
+        )
+        assert core_store.Table.load(run_dir, table_id).status == "active"
+
+        # Der stopped-Reuse-Zweig liefert strukturell IMMER `None` am
+        # Rueckgabewert -- die Wirkung wird ueber den frisch von Platte
+        # gelesenen Tischzustand geprueft (s. Record-Bindungs-Probe oben).
+        core_store.create_table_from_offer_log(
+            lobby, table_id, offer_log_events, {pid_a: char_a},
+        )
+        assert core_store.Table.load(run_dir, table_id).status == "closed", (
+            "Der saubere, zur Tischidentitaet passende Fall bleibt funktional."
         )
 
 

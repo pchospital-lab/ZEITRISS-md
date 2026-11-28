@@ -539,14 +539,21 @@ def run_lobby_window(session, ai_personas: frozenset[str] | None = None) -> Lobb
                     kind=LobbyOutcomeKind.OPEN_WITH_REASON, reason=reason,
                     table_id=resumable.table_id,
                 )
-            table, _resume_derivation = core_store.create_table_from_offer_log(
+            table, resume_derivation = core_store.create_table_from_offer_log(
                 lobby, resumable.table_id, offer_log_snapshot, chrononaut_ids_resume,
             )
             if table is None:
+                # R11-Nachzug (C1, AUFTRAG-UND-ABNAHME.md §2 "falls
+                # erforderlich"): dieser Caller verwarf bisher die
+                # praezise Store-`GroupDerivation.reason` (z.B. die neuen
+                # C1-/B2-Haltbegruendungen in `create_table_from_offer_
+                # log`) und druckte nur einen generischen Text --
+                # bestehender Begruendungstransport (die `reason` existiert
+                # bereits am Rueckgabewert), KEIN neuer Mechanismus.
                 reason = (
                     f"Lobby-Initiative: Tisch {resumable.table_id} konnte fuer die "
-                    "Wiederaufnahme nicht geladen werden — kontrolliert offen, kein "
-                    "automatischer Spielstart."
+                    f"Wiederaufnahme nicht geladen werden ({resume_derivation.reason}) — "
+                    "kontrolliert offen, kein automatischer Spielstart."
                 )
                 session._print(reason)
                 return LobbyWindowOutcome(
