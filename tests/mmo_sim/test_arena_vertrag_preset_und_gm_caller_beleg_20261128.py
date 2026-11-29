@@ -572,6 +572,46 @@ class TestArenaPendingPersonalClaimsSurviveRealSaveTransport(unittest.TestCase):
         # unterscheidbaren Anspruch (375 vs. 300).
         self.assertNotEqual(claim_a["amount_cu"], 375)
 
+    def test_null_resume_token_claim_keeps_first_export_reference_in_transport(self):
+        """Vorgebaute neue HQ-Exportstaende mit resume_token=null: der
+        vorhandene erste save_id-Bezug ueberlebt weitere Exporte und einen
+        vorgebauten banked-Stand. Belegt Daten-Erhalt, keine KI-Erzeugung
+        der Referenz und keinen ausgefuehrten Cashout."""
+        first = self._fixture("CHR-A-TEST", "Aria", 375)
+        first["arena"]["resume_token"] = None
+        first["arena"]["phase"] = "completed"
+        first["arena"]["pending_rewards"]["cu"] = 375
+        first_save_id = first["save_id"]
+        first["logs"]["notes"][-1] = _make_arena_pending_note(
+            "CHR-A-TEST", first["arena"]["contract_id"], first_save_id, "open", 375,
+        )
+        after_first = self._assert_real_transport_preserves(first, "null-token-first-export")
+
+        later = copy.deepcopy(after_first)
+        later["parent_save_id"] = first_save_id
+        later["save_id"] = first_save_id + "-next-export"
+        after_later = self._assert_real_transport_preserves(later, "null-token-later-export")
+        self.assertNotEqual(after_later["save_id"], first_save_id)
+        self.assertEqual(after_later["characters"][0]["wallet"], first["characters"][0]["wallet"])
+
+        banked = copy.deepcopy(after_later)
+        banked["parent_save_id"] = later["save_id"]
+        banked["save_id"] = first_save_id + "-banked-fixture"
+        banked["arena"]["pending_rewards"]["cu"] = 0
+        banked["characters"][0]["wallet"] += 375
+        banked["logs"]["notes"][-1] = _make_arena_pending_note(
+            "CHR-A-TEST", banked["arena"]["contract_id"], first_save_id, "banked", 375,
+        )
+        after_banked = self._assert_real_transport_preserves(banked, "null-token-prebuilt-banked")
+        for block, status in [(after_first, "open"), (after_later, "open"), (after_banked, "banked")]:
+            self.assertIsNone(block["arena"]["resume_token"])
+            claim = _parse_arena_pending_note(block["logs"]["notes"][-1])
+            self.assertEqual(claim["checkpoint"], first_save_id)
+            self.assertEqual(claim["char_id"], "CHR-A-TEST")
+            self.assertEqual(claim["contract"], block["arena"]["contract_id"])
+            self.assertEqual(claim["amount_cu"], 375)
+            self.assertEqual(claim["status"], status)
+
     def test_banked_claim_wallet_and_status_unchanged_by_load_export(self):
         save_a = self._fixture("CHR-A-TEST", "Aria", 375, status="banked", wallet=1375.0)
         after_a = self._assert_real_transport_preserves(save_a, "prebuilt-banked-A")

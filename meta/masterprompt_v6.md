@@ -1483,8 +1483,10 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
   kompakten `logs.notes[]`-Eintrag im kanonischen `ARENA-PENDING {...}`-
   Format nachweisbar (verbindlich gemäß `gameplay/kampagnenstruktur.md`
   §Persönliche Pending-Ansprüche Regel 6: `character.id`,
-  `arena.contract_id`, Checkpointbezug `arena.resume_token`, Status
-  `open`/`banked`, `amount_cu`; Cap 24, kein neues Feld) - Gruppensumme
+  `arena.contract_id`, Checkpointbezug `arena.resume_token`, sonst die
+  `save_id` des ersten persönlichen HQ-Exports dieses Anspruchs; einmal
+  gebundener Bezug bleibt erhalten, Status `open`/`banked`, `amount_cu`;
+  Cap 24, kein neues Feld) - Gruppensumme
   bedeutet **nicht** gleiche Auszahlung pro Person (s.
   `gameplay/kampagnenstruktur.md` §PvP-only Progression/Persönliche
   Pending-Ansprüche).

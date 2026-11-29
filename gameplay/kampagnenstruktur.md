@@ -2230,8 +2230,11 @@ Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
      ```
      Feldbindung: `char_id` ← `characters[].id` der eigenen Figur;
      `contract` ← tatsächlicher `arena.contract_id`; `checkpoint` ←
-     vorhandener konkreter HQ-/Übergabestand, konkret `arena.resume_token`
-     soweit tatsächlich gesetzt (kein neuer ID-Generator; spätere Exporte
+     vorhandenes `arena.resume_token`, soweit tatsächlich gesetzt. Ist es
+     `null` oder leer, übernimmt `checkpoint` die regulär vergebene `save_id`
+     des ersten persönlichen HQ-Exports dieses offenen Anspruchs. Der einmal
+     gebundene Bezug bleibt für denselben Anspruch bei späteren Exporten und
+     nach seiner Buchung unverändert (kein neuer ID-Generator; spätere Exporte
      duplizieren einen offenen Anspruch NICHT als neuen); `amount_cu` =
      eigener regelgerechter Betrag nach Regel 1-5 oben; `status` ∈ `open`
      (noch nicht gebucht) / `banked` (derselbe bereits einmal gebuchte
@@ -2283,7 +2286,7 @@ Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
   Abschalten dieser CU-Komponenten. Nur Missionsäquivalent,
   Training-XP-Herkunftslabel sowie Arena-Ruf/Ladder sind an den freien Slot
   gekoppelt und bleiben für nicht-slot-belohnte Serien aus.
-  **Gegenfälle:** Stand 0 + zwei gewonnene Serien -> zwei freie Slots, beide
+  **Gegenfälle:** Stand 0 + zwei gewonnene Serien -> zwei der drei freien Slots belegt, beide
   slot-belohnt (2 Missionsäquivalente, 2 Ruf-/Ladder-Ticks, volle CU beider
   Serien). Stand 2 + zwei gewonnene Pending-Serien -> genau **ein** Slot
   frei, die zuerst abgeschlossene Serie wird slot-belohnt (1
