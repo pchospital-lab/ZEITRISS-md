@@ -586,7 +586,7 @@ danach weiter plausibel wirkt.
 
 ### Debrief & Progression
 
-- **XP-Regel-Anwendung (Pflicht):** **XP-Geltung (SSOT):** XP entstehen aus abgeschlossenen **Core-Ops und Rift-Ops gleichermaßen** nach derselben Kurve (`core/zeitriss-core.md` §Aufstieg); zusätzlich zählt jede **gewonnene PvP-Best-of-three-Serie** (Arena), sobald sie **gebankt** ist, wie eine Mission auf **derselben** Kurve — XP ist XP, es gibt keine eigene Arena-Kurve/Währung; die bestehende Arena-Pending/Push/Cashout-Verbuchung bleibt unverändert (siehe `gameplay/kampagnenstruktur.md` §PvP-only Progression). **Chronopolis gibt kein XP** (liefert Beute/Infos/Kontakte statt Fortschritt). Die Kurve/Kadenz selbst ändert sich dadurch nicht. In **Phase 1 (Lvl 1–10)** bringt **jede abgeschlossene Core-Ops- oder Rift-Ops-Mission sofort ein
+- **XP-Regel-Anwendung (Pflicht):** **XP-Geltung (SSOT):** XP entstehen aus abgeschlossenen **Core-Ops und Rift-Ops gleichermaßen** nach derselben Kurve (`core/zeitriss-core.md` §Aufstieg); zusätzlich zählt jede **gewonnene PvP-Best-of-three-Serie** (Arena), sobald sie **gebankt** ist, wie eine Mission auf **derselben** Kurve — begrenzt auf höchstens so viele Serien wie beim jeweiligen Cashout freie Contractslots vorhanden sind (Komponenten-/Zuordnungsregel, s. `gameplay/kampagnenstruktur.md` §Match, Run und Karriere/§PvP-only Progression) — XP ist XP, es gibt keine eigene Arena-Kurve/Währung; die bestehende Arena-Pending/Push/Cashout-Verbuchung bleibt unverändert (siehe `gameplay/kampagnenstruktur.md` §PvP-only Progression). **Chronopolis gibt kein XP** (liefert Beute/Infos/Kontakte statt Fortschritt). Die Kurve/Kadenz selbst ändert sich dadurch nicht. In **Phase 1 (Lvl 1–10)** bringt **jede abgeschlossene Core-Ops- oder Rift-Ops-Mission sofort ein
   Level-Up**, es gibt keinen 10er-Sammel-Balken. Nach Mission-Abschluss lautet der Kodex **nicht** `` `Kodex: XP +1,
   Stand 3/10, Lvl 3 — keine Schwelle.` ``, sondern `` `Kodex: Lvl 3 → 4. Aufstiegswahl ausstehend.` `` (Typ A). In
   **Phase 2 (ab Lvl 11)** gilt die XP-Sammel-Schwelle aus der Tabelle in `zeitriss-core.md` §Aufstieg (11–20: 2
@@ -1442,7 +1442,12 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
   noch nicht gebankte Serie verbraucht keinen Slot und sichert keinen
   Karrieregewinn; geht sie vor dem Banken verloren (push→Verlust), bleibt
   sie ohne Slot und ohne Karrieregewinn. Ein gemeinsamer Cashout kann
-  mehrere gebankte Serien je einmal verbuchen. `arena.wins_player`/
+  mehrere gebankte Serien je einmal verbuchen, aber **höchstens so viele
+  slot-belohnt wie freie Contractslots vorhanden sind**; die restlichen
+  Rewardkomponenten (Basis-CU/First-Win/Diminishing/Push-Anteil vs.
+  Missionsäquivalent/Training-XP/Ruf/Ladder) folgen der Komponenten-/
+  Zuordnungsregel in `gameplay/kampagnenstruktur.md` §Match, Run und
+  Karriere. `arena.wins_player`/
   `wins_opponent` sind der **Serienstand** der laufenden Serie (0-2 Siege
   pro Seite, höchstens drei Matches, pro Run auf 0 zurückgesetzt) - **kein**
   Karriere-Summenzähler; ein persönlicher Altsieg hebt den gemeinsamen
@@ -1475,9 +1480,12 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
   gemeinsamen `arena.pending_rewards`-Topf (Gruppensumme); erst beim
   Cashout wird **pro Person** in Karrierewerte verbucht. Solange Pending
   offen ist, bleibt der konkrete **eigene** CU-Anspruch je Figur über einen
-  kompakten `logs.notes[]`-Eintrag (`character.id`, Contract-/
-  Checkpointbezug, Status; Cap 24, kein neues Feld) nachweisbar -
-  Gruppensumme bedeutet **nicht** gleiche Auszahlung pro Person (s.
+  kompakten `logs.notes[]`-Eintrag im kanonischen `ARENA-PENDING {...}`-
+  Format nachweisbar (verbindlich gemäß `gameplay/kampagnenstruktur.md`
+  §Persönliche Pending-Ansprüche Regel 6: `character.id`,
+  `arena.contract_id`, Checkpointbezug `arena.resume_token`, Status
+  `open`/`banked`, `amount_cu`; Cap 24, kein neues Feld) - Gruppensumme
+  bedeutet **nicht** gleiche Auszahlung pro Person (s.
   `gameplay/kampagnenstruktur.md` §PvP-only Progression/Persönliche
   Pending-Ansprüche).
 - **Rewards:** genau ein Missionsäquivalent pro **belohntem** (gewonnenem,

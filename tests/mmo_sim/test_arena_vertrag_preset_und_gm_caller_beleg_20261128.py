@@ -40,7 +40,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import re
+import copy
 import sys
 import tempfile
 import unittest
@@ -73,6 +73,8 @@ for _p in list(sys.path):
 
 from mmo_sim.adapters.gm_owui import GmOwuiTransport  # noqa: E402
 from _full_v7_fixture import full_v7_save  # noqa: E402
+from mmo_sim.domain.zeitriss import save_validation  # noqa: E402
+from mmo_sim.domain.zeitriss import saves as save_lib  # noqa: E402
 
 _PRESET_ID = "zeitriss-arena-vertrag-r1-test"
 
@@ -421,166 +423,288 @@ class TestRealSyncCallerPatchesExistingPresetIdempotently(unittest.TestCase):
 
 
 # -----------------------------------------------------------------------
-# N2-Erhaltungstest (Nachzug r2): persoenliche Pending-Anspruche ueber
-# logs.notes[] eindeutig erhalten (F4). Reiner Transport-/Struktur-Test:
-# belegt NUR, dass ein kompakter, eindeutig gekennzeichneter Eintrag im
-# bestehenden Traeger logs.notes[] (Cap 24, kein neues Feld/Schema) Owner
-# (character.id), Anspruch, Contract-/Checkpointbezug und Status transportiert
-# und bei Mehrfachimport nicht doppelt summiert wird -- KEIN Nachweis, dass
-# eine spielende KI-SL dies tatsaechlich befolgt (kein Live-Arenalauf, keine
-# bezahlte Inferenz, keine echten Saves). Format/Parser sind reiner
+# N3-Erhaltungstest (Nachzug r3, additive Berichtigung zu r2 CLAIM-4/5/6/7,
+# s. GENERAL-URTEIL.md "Belegkorrektur"): echter, begrenzter Save-
+# Transporttest ueber die Pflichtstrecke (wie tools/probe_save_transport.py,
+# bereits bestandene Generalprobe): vollstaendige synthetische v7-Fixture
+# -> fenced JSON -> save_validation.extract_checked_single ->
+# validate_save_block gegen BEIDE v7-Schemas -> vorhandene
+# saves.extract_personal_saves-Serialisierung -> erneutes Einlesen.
+# Verglichen werden Owner, Anspruch, Contract-/Checkpointbezug, Status und
+# unveraenderte Wallets ueber den gesamten Transportweg.
+#
+# Additive r2-Berichtigung (ersetzt NICHT die alten Berichte): die fuenf
+# r2-Tests mutierten nur Fixture-Dictionaries und riefen eigene Regex-/
+# Listenhelfer auf -- KEINE Schemaannahme, KEINE echte Save-Extraktion.
+# CLAIM-4/5/6/7 der r2-Rueckgabe war damit zu weit ausgewiesen. Dieser
+# Nachzug schliesst genau diese Luecke mit der echten Pflichtstrecke.
+#
+# Ehrliche Grenze (bleibt wie im General-Urteil benannt): reiner Transport-/
+# Strukturtest. Belegt NICHT, dass eine spielende KI-SL dieses Notizformat
+# (gameplay/kampagnenstruktur.md Persoenliche Pending-Anspruche Regel 6)
+# tatsaechlich befolgt (kein Live-Arenalauf, keine bezahlte Inferenz, kein
+# ausgefuehrter Cashout, kein Live-Mehrfachimport). Format ist reiner
 # Testcode fuer dieses Nachzug-Beispiel, keine Produktlogik in runtime.js.
 # -----------------------------------------------------------------------
 
-_ARENA_PENDING_NOTE_RE = re.compile(
-    r"^ARENA-PENDING char_id=(?P<char_id>\S+) contract=(?P<contract>\S+) "
-    r"checkpoint=(?P<checkpoint>\S+) status=(?P<status>\S+) "
-    r"amount_cu=(?P<amount_cu>\d+)$"
-)
+_ARENA_PENDING_PREFIX = "ARENA-PENDING "
 
 
 def _make_arena_pending_note(char_id, contract, checkpoint, status, amount_cu):
-    """Testhelper: kompakter, eindeutig gekennzeichneter logs.notes[]-Eintrag
-    fuer einen offenen persoenlichen Arena-Pending-Anspruch (F4-Traeger,
-    keine neue Top-Level-/Arena-Struktur, kein Schemaumbau)."""
-    return (
-        f"ARENA-PENDING char_id={char_id} contract={contract} "
-        f"checkpoint={checkpoint} status={status} amount_cu={amount_cu}"
-    )
+    """Testhelper: kompakter logs.notes[]-Eintrag im kanonischen
+    ARENA-PENDING {json}-Format (gameplay/kampagnenstruktur.md Persoenliche
+    Pending-Anspruche Regel 6; JSON-in-String vermeidet Leerzeichen-in-IDs
+    und die unzulaessige Ganzzahl-Verengung von amount_cu)."""
+    payload = {
+        "char_id": char_id, "contract": contract, "checkpoint": checkpoint,
+        "status": status, "amount_cu": amount_cu,
+    }
+    return _ARENA_PENDING_PREFIX + json.dumps(payload, ensure_ascii=False)
 
 
-def _parse_arena_pending_notes(notes):
-    """Testhelper: extrahiert alle ARENA-PENDING-Eintraege aus logs.notes[];
-    ignoriert alles andere (z. B. gemeinsame Flavor-/Kontrollsummen-Notizen)."""
-    parsed = []
-    for entry in notes:
-        match = _ARENA_PENDING_NOTE_RE.match(entry)
-        if match:
-            data = match.groupdict()
-            data["amount_cu"] = int(data["amount_cu"])
-            parsed.append(data)
-    return parsed
+def _parse_arena_pending_note(note):
+    """Testhelper: liest EINEN ARENA-PENDING-Eintrag zurueck (reiner
+    Testparser fuer Assertions, keine Produktlogik)."""
+    assert note.startswith(_ARENA_PENDING_PREFIX), note
+    return json.loads(note[len(_ARENA_PENDING_PREFIX):])
 
 
 def _prune_notes(notes, cap=24):
-    """Testhelper: Save-Groessenbudget-Pruning fuer logs.notes (SF ~468 "logs.notes
-    max 24", "die neuesten Eintraege bleiben erhalten")."""
+    """Testhelper (Demonstrationszweck, s. GENERAL-URTEIL.md
+    'Belegkorrektur'): ein selbstgeschriebener notes[-cap:]-Pruner ist KEIN
+    Beleg fuer produktive KI-Logverdichtung -- er zeigt hier NUR am
+    Testhelper selbst, dass naives Tail-Pruning einen AELTEREN offenen
+    Anspruch vor neueren Flavor-Notizen verlieren kann (Gegenbeispiel zum
+    Helper, kein Produktbefund). Von den echten Transporttests unten NICHT
+    als Erhaltungsbeleg verwendet -- s. test_notes_cap_is_schema_transport_
+    boundary_not_self_written_pruning fuer die tatsaechlich wirkende
+    Schema-/Transportgrenze."""
     return notes[-cap:] if len(notes) > cap else list(notes)
 
 
-class TestArenaPendingPersonalClaimsPreservedViaLogsNotes(unittest.TestCase):
-    """N2-Erhaltungstest (F4): persoenliche Pending-Anspruche bleiben ueber
-    logs.notes[] je Figur eindeutig unterscheidbar erhalten -- auch bei den
-    zwei Pflicht-Asymmetriefaellen 375/300 und 300/375 bei gleicher
-    Gruppensumme 675 (UNIT-1b, gameplay/kampagnenstruktur.md), und
-    gemeinsame Kontrollsummen werden beim Mehrfachimport nicht doppelt
-    addiert."""
+def _fenced(block):
+    return "```json\n" + json.dumps(block, ensure_ascii=False) + "\n```"
 
-    _CONTRACT = "contract-2026-11-29-arena-r2"
+
+class TestArenaPendingPersonalClaimsSurviveRealSaveTransport(unittest.TestCase):
+    """N3-Erhaltungstest (F4, additive r2-Berichtigung): persoenliche
+    Pending-Anspruche ueberleben die ECHTE v7-Pflichtstrecke
+    (extract_checked_single -> validate_save_block gegen beide Schemas ->
+    extract_personal_saves -> erneutes Einlesen) unveraendert -- Owner,
+    Anspruch, Contract-/Checkpointbezug, Status und Wallet. Pflicht-
+    Asymmetriefaelle 375/300 und 300/375 (UNIT-1b) bleiben erhalten; bereits
+    gebankter Zustand, Notizen-Cap als Schema-/Transportgrenze, identische
+    Wiederholung und Konflikt werden GETRENNT behandelt."""
+
+    _CONTRACT = "contract-2026-11-29-arena-r3"
     _CHECKPOINT = "checkpoint-04"
 
-    def test_asymmetric_run_a375_b300_claims_distinguishable_via_notes(self):
-        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
-        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
-        save_a["logs"]["notes"].append(_make_arena_pending_note(
-            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
-        ))
-        save_b["logs"]["notes"].append(_make_arena_pending_note(
-            "CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300,
-        ))
+    def _fixture(self, char_id, name, amount_cu, status="open", wallet=1000.0, notes=None):
+        save = full_v7_save(char_id, name=name, wallet=wallet)
+        save["arena"].update(contract_id=self._CONTRACT, resume_token=self._CHECKPOINT)
+        pending_note = _make_arena_pending_note(
+            char_id, self._CONTRACT, self._CHECKPOINT, status, amount_cu,
+        )
+        save["logs"]["notes"] = (notes if notes is not None else []) + [pending_note]
+        return save
 
-        claims_a = _parse_arena_pending_notes(save_a["logs"]["notes"])
-        claims_b = _parse_arena_pending_notes(save_b["logs"]["notes"])
-        self.assertEqual(len(claims_a), 1)
-        self.assertEqual(len(claims_b), 1)
-        self.assertEqual(claims_a[0]["char_id"], "CHR-A-TEST")
-        self.assertEqual(claims_a[0]["amount_cu"], 375)
-        self.assertEqual(claims_a[0]["status"], "open")
-        self.assertEqual(claims_a[0]["contract"], self._CONTRACT)
-        self.assertEqual(claims_a[0]["checkpoint"], self._CHECKPOINT)
-        self.assertEqual(claims_b[0]["char_id"], "CHR-B-TEST")
-        self.assertEqual(claims_b[0]["amount_cu"], 300)
+    def _assert_real_transport_preserves(self, block, label):
+        """Faehrt EXAKT die Pflichtstrecke (wie tools/probe_save_transport.py):
+        extract_checked_single -> validate_save_block (beide Schemas) ->
+        extract_personal_saves -> erneutes fenced Einlesen -> erneute
+        Annahme. Vergleicht den vollstaendigen Block (Owner, Anspruch,
+        Contract-/Checkpointbezug, Status, Wallet) auf Gleichheit."""
+        cid = block["characters"][0]["id"]
+        text = _fenced(block)
+        found, conflicts = save_validation.extract_checked_single(text, cid)
+        self.assertEqual(conflicts, [], label)
+        self.assertEqual(found, block, label)
+        accepted = save_validation.validate_save_block(found, cid)
+        self.assertTrue(accepted.accepted, (label, accepted.feedback_items))
+        with tempfile.TemporaryDirectory(prefix="zr-r3-test-save-") as run_dir:
+            records = save_lib.extract_personal_saves(
+                text, run_dir, 1, {cid: "r3-test-persona"}, write=True,
+            )
+            self.assertEqual(len(records), 1, label)
+            self.assertTrue(records[0]["single_char_ok"], label)
+            disk_block = json.loads(Path(records[0]["path"]).read_text(encoding="utf-8"))
+            self.assertEqual(disk_block, block, (label, "Serializer hat Daten veraendert"))
+            reread, reread_conflicts = save_validation.extract_checked_single(_fenced(disk_block), cid)
+            self.assertEqual(reread_conflicts, [], label)
+            reread_accepted = save_validation.validate_save_block(reread, cid)
+            self.assertTrue(reread_accepted.accepted, (label, reread_accepted.feedback_items))
+            self.assertEqual(reread, block, (label, "Re-Read hat Daten veraendert"))
+        return disk_block
+
+    def test_asymmetric_run_a375_b300_claim_survives_real_v7_save_transport(self):
+        save_a = self._fixture("CHR-A-TEST", "Aria", 375)
+        save_b = self._fixture("CHR-B-TEST", "Boro", 300)
+        after_a = self._assert_real_transport_preserves(save_a, "open-375-A")
+        after_b = self._assert_real_transport_preserves(save_b, "open-300-B")
+        claim_a = _parse_arena_pending_note(after_a["logs"]["notes"][-1])
+        claim_b = _parse_arena_pending_note(after_b["logs"]["notes"][-1])
+        self.assertEqual(claim_a["char_id"], "CHR-A-TEST")
+        self.assertEqual(claim_a["amount_cu"], 375)
+        self.assertEqual(claim_a["status"], "open")
+        self.assertEqual(claim_a["contract"], self._CONTRACT)
+        self.assertEqual(claim_a["checkpoint"], self._CHECKPOINT)
+        self.assertEqual(claim_b["char_id"], "CHR-B-TEST")
+        self.assertEqual(claim_b["amount_cu"], 300)
         # Gleiche Teilnahme (Contract/Checkpoint) != gleiche Auszahlung.
-        self.assertNotEqual(claims_a[0]["amount_cu"], claims_b[0]["amount_cu"])
-        self.assertEqual(claims_a[0]["amount_cu"] + claims_b[0]["amount_cu"], 675)
+        self.assertNotEqual(claim_a["amount_cu"], claim_b["amount_cu"])
+        self.assertEqual(claim_a["amount_cu"] + claim_b["amount_cu"], 675)
+        # Wallets unveraendert durch blossen Transport (kein ausgefuehrter Cashout).
+        self.assertEqual(save_a["characters"][0]["wallet"], after_a["characters"][0]["wallet"])
+        self.assertEqual(save_b["characters"][0]["wallet"], after_b["characters"][0]["wallet"])
 
-    def test_mirrored_asymmetric_run_a300_b375_claims_distinguishable_via_notes(self):
-        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
-        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
-        save_a["logs"]["notes"].append(_make_arena_pending_note(
-            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300,
-        ))
-        save_b["logs"]["notes"].append(_make_arena_pending_note(
-            "CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
-        ))
-
-        claims_a = _parse_arena_pending_notes(save_a["logs"]["notes"])
-        claims_b = _parse_arena_pending_notes(save_b["logs"]["notes"])
-        self.assertEqual(claims_a[0]["amount_cu"], 300)
-        self.assertEqual(claims_b[0]["amount_cu"], 375)
-        self.assertEqual(claims_a[0]["amount_cu"] + claims_b[0]["amount_cu"], 675)
+    def test_mirrored_asymmetric_run_a300_b375_claim_survives_real_v7_save_transport(self):
+        save_a = self._fixture("CHR-A-TEST", "Aria", 300)
+        save_b = self._fixture("CHR-B-TEST", "Boro", 375)
+        after_a = self._assert_real_transport_preserves(save_a, "open-300-A")
+        after_b = self._assert_real_transport_preserves(save_b, "open-375-B")
+        claim_a = _parse_arena_pending_note(after_a["logs"]["notes"][-1])
+        claim_b = _parse_arena_pending_note(after_b["logs"]["notes"][-1])
+        self.assertEqual(claim_a["amount_cu"], 300)
+        self.assertEqual(claim_b["amount_cu"], 375)
+        self.assertEqual(claim_a["amount_cu"] + claim_b["amount_cu"], 675)
         # Die Spiegelung darf nicht mit dem ersten Fall verwechselbar sein --
         # derselbe Owner (CHR-A-TEST) traegt in den zwei Faellen einen
         # unterscheidbaren Anspruch (375 vs. 300).
-        self.assertNotEqual(claims_a[0]["amount_cu"], 375)
+        self.assertNotEqual(claim_a["amount_cu"], 375)
 
-    def test_personal_claim_survives_notes_cap_pruning(self):
-        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
-        flavor_notes = [f"Flavor-Notiz #{i}: unwichtiger HQ-Smalltalk." for i in range(30)]
+    def test_banked_claim_wallet_and_status_unchanged_by_load_export(self):
+        save_a = self._fixture("CHR-A-TEST", "Aria", 375, status="banked", wallet=1375.0)
+        after_a = self._assert_real_transport_preserves(save_a, "prebuilt-banked-A")
+        claim_before = _parse_arena_pending_note(save_a["logs"]["notes"][-1])
+        claim_after = _parse_arena_pending_note(after_a["logs"]["notes"][-1])
+        self.assertEqual(claim_before["status"], "banked")
+        self.assertEqual(
+            claim_after["status"], "banked",
+            "Load/Export darf einen bereits gebankten Anspruch nicht erneut als offen fuehren",
+        )
+        self.assertEqual(
+            save_a["characters"][0]["wallet"], after_a["characters"][0]["wallet"],
+            "Export/Load darf das Wallet eines bereits gebankten Anspruchs nicht veraendern "
+            "(kein ausgefuehrter Cashout durch blossen Transport)",
+        )
+
+    def test_notes_cap_is_schema_transport_boundary_not_self_written_pruning(self):
+        """Cap 24 (logs.notes max) ist eine SCHEMA-/Transportgrenze, kein
+        produktiver KI-Erhaltungsbeleg (GENERAL-URTEIL.md Belegkorrektur):
+        ein aelterer offener Anspruch VOR 23 neueren Flavor-Notizen (= 24
+        Notizen gesamt) wird vom echten Schema akzeptiert und transportiert
+        die Pflichtstrecke unveraendert; bei 25 Notizen weist das
+        VORHANDENE, unveraenderte Exportschema den Block zurueck (maxItems)
+        -- das ist die wirkende Grenze, nicht ein selbst geschriebener
+        notes[-24:]-Pruner. Offene Modellbefolgungsgrenze (NICHT hier
+        bewiesen): ob eine spielende KI-SL diesen Cap tatsaechlich einhaelt
+        bzw. den aelteren offenen Anspruch beim eigenen Logverdichten
+        erhaelt, bleibt ohne echten Modell-Turn unverifiziert -- s. Report."""
         pending_note = _make_arena_pending_note(
             "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
         )
-        save_a["logs"]["notes"] = flavor_notes + [pending_note]
-        self.assertEqual(len(save_a["logs"]["notes"]), 31)
-
-        pruned = _prune_notes(save_a["logs"]["notes"], cap=24)
-        self.assertEqual(len(pruned), 24)
-        claims = _parse_arena_pending_notes(pruned)
-        self.assertEqual(len(claims), 1, "offener persoenlicher Anspruch darf beim "
-                          "zulaessigen Logverdichten (Cap 24) nicht verschwinden")
-        self.assertEqual(claims[0]["amount_cu"], 375)
-
-    def test_banked_status_no_longer_counts_as_open_after_cashout(self):
         save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
-        save_a["logs"]["notes"].append(_make_arena_pending_note(
-            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "banked", 375,
-        ))
-        claims = _parse_arena_pending_notes(save_a["logs"]["notes"])
-        open_claims = [c for c in claims if c["status"] == "open"]
-        self.assertEqual(len(claims), 1)
-        self.assertEqual(len(open_claims), 0, "nach Cashout gilt der Anspruch nicht "
-                          "mehr als offen (kein erneutes Buchen durch simples "
-                          "Laden/Exportieren)")
+        save_a["arena"].update(contract_id=self._CONTRACT, resume_token=self._CHECKPOINT)
+        save_a["logs"]["notes"] = [pending_note] + [f"Flavor-{i}" for i in range(23)]
+        self.assertEqual(len(save_a["logs"]["notes"]), 24)
+        after_a = self._assert_real_transport_preserves(save_a, "claim-first-at-24-note-cap")
+        self.assertEqual(
+            after_a["logs"]["notes"][0], pending_note,
+            "der AELTERE offene Anspruch bleibt an erster Stelle real erhalten (24 Notizen, "
+            "gueltiges Schema) -- keine Reihenfolgeaenderung durch den Transport",
+        )
+
+        over_cap = copy.deepcopy(save_a)
+        over_cap["logs"]["notes"].append("Flavor-over-cap")
+        self.assertEqual(len(over_cap["logs"]["notes"]), 25)
+        rejected = save_validation.validate_save_block(over_cap, "CHR-A-TEST")
+        self.assertFalse(
+            rejected.accepted,
+            "25 Notizen muessen vom VORHANDENEN Exportschema zurueckgewiesen werden "
+            "(Schema-/Transportgrenze), nicht durch einen selbstgeschriebenen Testpruner",
+        )
+        self.assertTrue(
+            any(e.path == "/logs/notes" and e.check == "maxItems" for e in rejected.structure.errors),
+            rejected.structure.errors,
+        )
+
+    def test_naive_tail_pruner_loses_older_open_claim_negative_control(self):
+        """NEGATIV-KONTROLLE (fuehrt das bisher nur im Docstring von
+        _prune_notes behauptete Gegenbeispiel tatsaechlich aus): ein
+        selbstgeschriebener notes[-cap:]-Tailpruner VERLIERT den aelteren
+        offenen Anspruch, sobald neuere Flavor-Notizen ihn ueber den Cap
+        druecken -- genau DESHALB ist er kein Erhaltungsbeleg. Die wirkende
+        Grenze ist die Schema-maxItems-Zurueckweisung (s.
+        test_notes_cap_is_schema_transport_boundary_not_self_written_pruning),
+        nicht dieser Pruner."""
+        pending_note = _make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
+        )
+        notes = [pending_note] + [f"Flavor-{i}" for i in range(24)]
+        self.assertEqual(len(notes), 25)
+        self.assertIn(pending_note, notes)
+        pruned = _prune_notes(notes, cap=24)
+        self.assertEqual(len(pruned), 24)
+        self.assertNotIn(
+            pending_note, pruned,
+            "naives Tail-Pruning verliert den aelteren offenen Anspruch -- "
+            "deshalb ist ein selbstgeschriebener Pruner KEIN Erhaltungsbeleg",
+        )
+
+    def test_identical_duplicate_note_block_no_conflict_in_real_strict_extraction(self):
+        """Identische Wiederholung (gleicher Inhalt mehrfach im Text) ist
+        KEIN Konflikt -- der echte strikte Extraktor liefert deterministisch
+        den ersten Treffer, keine Konfliktliste."""
+        save_a = self._fixture("CHR-A-TEST", "Aria", 375)
+        identical_duplicate_text = _fenced(save_a) + "\n" + _fenced(copy.deepcopy(save_a))
+        found, conflicts = save_validation.extract_checked_single(identical_duplicate_text, "CHR-A-TEST")
+        self.assertEqual(conflicts, [])
+        self.assertEqual(found, save_a)
+        self.assertTrue(save_validation.validate_save_block(found, "CHR-A-TEST").accepted)
+
+    def test_conflicting_same_owner_blocks_rejected_by_real_strict_extraction(self):
+        """Ein widersprechender Block fuer DENSELBEN Owner (abweichender
+        amount_cu im Pending-Eintrag) wird vom echten strikten Extraktor
+        verworfen (SC06) -- getrennt von der identischen Wiederholung oben."""
+        save_a = self._fixture("CHR-A-TEST", "Aria", 375)
+        conflicting_block = copy.deepcopy(save_a)
+        conflicting_block["logs"]["notes"][-1] = _make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300,
+        )
+        conflicting_text = _fenced(save_a) + "\n" + _fenced(conflicting_block)
+        found, conflicts = save_validation.extract_checked_single(conflicting_text, "CHR-A-TEST")
+        self.assertIsNone(
+            found,
+            "ein widersprechender Block fuer denselben Owner darf NIE als einer der "
+            "beiden Bloecke uebernommen werden (SC06)",
+        )
+        self.assertTrue(conflicts)
 
     def test_shared_group_sum_control_note_not_double_counted_on_multi_import(self):
-        """Gemeinsame Kontrollsummen (Flavor-Notiz, die 675 nennt) duerfen beim
-        Mehrfachimport beider Personal-Saves NICHT zusaetzlich zu den eigenen
-        ARENA-PENDING-Anspruechen aufsummiert werden."""
+        """Gemeinsame Kontrollsummen (Flavor-Notiz, die 675 nennt) duerfen
+        beim echten Mehrfachimport beider Personal-Saves NICHT zusaetzlich
+        zu den eigenen ARENA-PENDING-Anspruechen aufsummiert werden."""
         shared_flavor = "Gruppenrueckblick: gemeinsame Arena-Serie, Gruppensumme 675 CU (geteilter Kontext)."
-        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
-        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
-        save_a["logs"]["notes"] = [
-            shared_flavor,
-            _make_arena_pending_note("CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375),
-        ]
-        save_b["logs"]["notes"] = [
-            shared_flavor,
-            _make_arena_pending_note("CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300),
-        ]
+        save_a = self._fixture("CHR-A-TEST", "Aria", 375, notes=[shared_flavor])
+        save_b = self._fixture("CHR-B-TEST", "Boro", 300, notes=[shared_flavor])
 
-        # Mehrfachimport: beide Personal-Saves gleichzeitig eingelesen.
-        imported_notes = save_a["logs"]["notes"] + save_b["logs"]["notes"]
-        self.assertEqual(imported_notes.count(shared_flavor), 2, "Flavor-Notiz liegt "
-                          "bei beiden Personen vor (gemeinsame Erinnerung).")
+        combined_text = _fenced(save_a) + "\n" + _fenced(save_b)
+        found_a, conflicts_a = save_validation.extract_checked_single(combined_text, "CHR-A-TEST")
+        found_b, conflicts_b = save_validation.extract_checked_single(combined_text, "CHR-B-TEST")
+        self.assertEqual(conflicts_a, [])
+        self.assertEqual(conflicts_b, [])
+        self.assertEqual(found_a, save_a)
+        self.assertEqual(found_b, save_b)
+        self.assertTrue(save_validation.validate_save_block(found_a, "CHR-A-TEST").accepted)
+        self.assertTrue(save_validation.validate_save_block(found_b, "CHR-B-TEST").accepted)
 
-        claims = _parse_arena_pending_notes(imported_notes)
-        total = sum(c["amount_cu"] for c in claims)
-        self.assertEqual(len(claims), 2, "nur die zwei eigenen ARENA-PENDING-Eintraege, "
-                          "die Flavor-Notiz wird vom Parser ignoriert")
-        self.assertEqual(total, 675, "Gruppensumme entsteht einmal aus der Summe der "
-                          "eigenen Anspruche, nicht durch Mitzaehlen der geteilten "
-                          "Kontrollsummen-Notiz")
-
+        claim_a = _parse_arena_pending_note(found_a["logs"]["notes"][-1])
+        claim_b = _parse_arena_pending_note(found_b["logs"]["notes"][-1])
+        self.assertEqual(
+            claim_a["amount_cu"] + claim_b["amount_cu"], 675,
+            "Gruppensumme entsteht einmal aus der Summe der eigenen Anspruche, nicht durch "
+            "Mitzaehlen der geteilten Kontrollsummen-Notiz",
+        )
 
 if __name__ == "__main__":
     unittest.main()

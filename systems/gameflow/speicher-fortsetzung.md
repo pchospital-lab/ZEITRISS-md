@@ -1640,10 +1640,12 @@ zum Abschluss des Match-Debriefs.
 persönliche CU-Ansprüche nutzt der Match-Debrief denselben Träger wie die
 übrigen persönlichen Deltas (§Pro-ID-Projektion statt Root-Kopie oben,
 Cap siehe `logs.notes` max 24): einen kompakten Eintrag in `logs.notes[]`
-mit `character.id`, Contract-/Checkpointbezug und Status - keine neue
-Top-Level-/Arena-Struktur, kein Schemaumbau. Load/Export bucht dabei
-nichts; nach erledigtem Cashout gilt derselbe Anspruch durch erneutes
-Laden/Exportieren nicht wieder als offen.
+im **selben** kanonischen `ARENA-PENDING {...}`-Format, das
+`gameplay/kampagnenstruktur.md` §Persönliche Pending-Ansprüche Regel 6
+festlegt (kein Zweitformat hier) - keine neue Top-Level-/Arena-Struktur,
+kein Schemaumbau. Load/Export bucht dabei nichts; nach erledigtem Cashout
+gilt derselbe Anspruch durch erneutes Laden/Exportieren nicht wieder als
+offen.
 
 ### Gruppenregel bei Todesfällen (Core/Rift/Chronopolis)
 

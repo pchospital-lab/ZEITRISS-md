@@ -2220,6 +2220,25 @@ Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
   5. Offene Ansprüche bleiben bei zulässiger Logverdichtung erhalten;
      fehlende Altbelege werden NICHT geraten, nullgesetzt, pauschal
      halbiert oder handediert - die Informationslücke bleibt sichtbar.
+  6. **Konkretes Notizformat (aktuelle PR-Vertragspräzisierung für
+     reguläre neue Exporte; keine Änderung alter Saves):** Der Eintrag ist
+     ein String mit festem Präfix `ARENA-PENDING` und einem JSON-Objekt als
+     Textinhalt - vermeidet unklare Leerzeichen in IDs und verengt
+     `amount_cu` nicht künstlich auf Ganzzahlen:
+     ```text
+     ARENA-PENDING {"char_id":"CHR-A-TEST","contract":"CONTRACT-TEST","checkpoint":"CHECKPOINT-TEST","status":"open","amount_cu":375}
+     ```
+     Feldbindung: `char_id` ← `characters[].id` der eigenen Figur;
+     `contract` ← tatsächlicher `arena.contract_id`; `checkpoint` ←
+     vorhandener konkreter HQ-/Übergabestand, konkret `arena.resume_token`
+     soweit tatsächlich gesetzt (kein neuer ID-Generator; spätere Exporte
+     duplizieren einen offenen Anspruch NICHT als neuen); `amount_cu` =
+     eigener regelgerechter Betrag nach Regel 1-5 oben; `status` ∈ `open`
+     (noch nicht gebucht) / `banked` (derselbe bereits einmal gebuchte
+     Anspruch, Regel 2 oben). `meta/masterprompt_v6.md` bindet dieses
+     Format verbindlich am Pending-Anker; `systems/gameflow/speicher-
+     fortsetzung.md` verweist am F4-Träger auf denselben Vertrag statt ein
+     zweites Format zu definieren.
 
 #### Match, Run und Karriere {#arena-match-run-karriere}
 
@@ -2239,6 +2258,42 @@ Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
   gepushte, noch nicht gebankte Serie verbraucht keinen Slot und sichert
   keinen Karrieregewinn; geht sie vor dem Banken verloren (push→Verlust),
   bleibt sie ohne Slot und ohne Karrieregewinn.
+- **Gemeinsamer Cashout mit mehreren gewonnenen Pending-Serien
+  (Komponenten-/Zuordnungsregel; aktuelle PR-Entscheidung, keine
+  Originalquelle legt dies ausdrücklich fest):** Beim gemeinsamen Cashout
+  werden die gewonnenen, bislang ungebankten Serien in Abschlussreihenfolge
+  gegen die noch freien Contractslots (`arena.rewarded_runs_this_contract`,
+  Cap 3, s. §Anti-Grinding: Cooldown) gewertet. Als **slot-belohnt** zählen
+  höchstens die Serien, für die zum Zeitpunkt dieses Cashouts ein Slot frei
+  ist; genau diese Serien erhalten je **einen** Slotverbrauch (`+= 1`) sowie
+  je **ein** Missionsäquivalent samt Training-XP-Herkunftslabel (s.
+  §PvP-only Progression) und je einen Arena-Ruf-/Ladder-Tick auf der
+  normalen Kurve. Weitere, in derselben Wertung nicht mehr slot-belohnte
+  Serien erzeugen **weder** einen zusätzlichen Slotverbrauch **noch** ein
+  weiteres Missionsäquivalent **noch** einen weiteren Ruf-/Ladder-Tick.
+  Speichern/Exportieren/Laden wiederholt diese Wertung nicht.
+  **Restreward komponentenweise:** Basis-CU (inkl. eines ggf. nach
+  §Diminishing Returns greifenden 50-%-Malus), First-Win-Zuschlag und der
+  während eines Push laufend gewonnene Matchanteil (Push-Anteil) bleiben
+  davon unberührt - sie entstehen weiterhin **pro gewonnenem Match** wie
+  bisher im gemeinsamen `arena.pending_rewards.cu`-Topf bzw. im
+  persönlichen Anspruch (s. §Persönliche Pending-Ansprüche) und werden beim
+  Cashout wie gewohnt **einmal** gebankt, unabhängig davon, ob die
+  zugehörige Serie einen freien Slot erhielt - **kein** stilles globales
+  Abschalten dieser CU-Komponenten. Nur Missionsäquivalent,
+  Training-XP-Herkunftslabel sowie Arena-Ruf/Ladder sind an den freien Slot
+  gekoppelt und bleiben für nicht-slot-belohnte Serien aus.
+  **Gegenfälle:** Stand 0 + zwei gewonnene Serien -> zwei freie Slots, beide
+  slot-belohnt (2 Missionsäquivalente, 2 Ruf-/Ladder-Ticks, volle CU beider
+  Serien). Stand 2 + zwei gewonnene Pending-Serien -> genau **ein** Slot
+  frei, die zuerst abgeschlossene Serie wird slot-belohnt (1
+  Missionsäquivalent, 1 Ruf-/Ladder-Tick), die zweite Serie bleibt ohne
+  weiteren Slot/Missionsäquivalent/Ruf-Tick, ihre Basis-CU/First-Win/
+  Diminishing/Push-Anteil werden trotzdem gebankt. Stand 3 + eine weitere
+  gewonnene Serie -> **kein** neuer Slot (Cap bereits ausgeschöpft, die
+  Bonuspause nach §Anti-Grinding: Cooldown greift für Missionsäquivalent/
+  Training-XP/Ruf/Ladder), die Serie bankt weiterhin ihre Basis-CU/
+  First-Win/Diminishing/Push-Anteil.
 - **Cashout:** die Entscheidung, Pending-Rewards nach einem gewonnenen Run
   sicher zu banken (Alternative: Push in eine weitere Serie, siehe
   Showdown-Regel oben).
@@ -2293,9 +2348,11 @@ Paradoxon-/Rift-Ökonomie:
   als normales `characters[].xp` zählen, plus **Missionsäquivalent**
   (genau ein Missionsäquivalent pro belohntem Run = gewonnener, gebankter
   BO3-Serie; s. §Match, Run und Karriere). Werden mehrere Serien gepusht und
-  erst am Ende gebankt, zählt jede gebankte Serie als eigenes
-  Missionsäquivalent; ein Cashout-Event kann also mehrere Missionsäquivalente
-  buchen.
+  erst am Ende gebankt, zählt jede **slot-belohnte** gebankte Serie als
+  eigenes Missionsäquivalent; ein Cashout-Event kann also mehrere
+  Missionsäquivalente buchen, aber **höchstens so viele wie beim Cashout
+  freie Contractslots vorhanden waren** (Komponenten-/Zuordnungsregel s.
+  §Match, Run und Karriere).
 - Level-Ups laufen über dieselbe Pflichtlogik wie überall:
   genau eine Wahl pro neuem Level und persistenter Eintrag in `level_history`.
 - Arena-Cashouts dürfen CU, Arena-Ruf, Training-XP und Ladder-Fortschritt vergeben;
