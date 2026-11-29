@@ -2117,7 +2117,7 @@ Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
   inkl. First-Win/Diminishing) greift **pro gewonnenem Match** innerhalb
   der laufenden BO3-Serie - nicht erst einmalig pro ganzer Serie. Das
   separate, serien-granulare Maß ist `rewarded_runs_this_contract`
-  (ein belohnter Run = eine gewonnene Serie, s. §Match, Run und Karriere)
+  (ein belohnter Run = eine gewonnene UND gebankte Serie, s. §Match, Run und Karriere)
   und läuft **zusätzlich**, nicht alternativ.
 - **Einheit:** CU/XP/Ruf werden **pro teilnehmender Person** verbucht
   (`characters[].xp`, figurgebundenes Wallet). Bis zum Cashout laufen die
@@ -2137,20 +2137,47 @@ Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
     zusätzliche, bisher nicht persistierte Teamgrößenreferenz aus. Keine
     doppelte Auszahlung, keine stille Halbierung.
 - **Vollständiges Duo-Beispiel (UNIT-1, Beispielwerte - keine neue globale
-  Basis):** zwei Personen, Anfangswallets je 1.000 CU, vorgegebene
-  Beispiel-Basis 100 CU (SL-Ermessen dieses Laufs), Tier 2 (×1,5),
-  First-Win-Slot für dieses Tier bereits verbraucht (Bonuspriorität greift
-  nicht in diesem Beispiel). Beispiel-Matchreward **150 CU je Person**
-  (100 × 1,5). Zwei gewonnene Matches gegen **unterschiedliche Gegnertypen** (also kein Diminishing-Malus in diesem Beispiel; bei zweimal demselben Typ griffe laut §Zusammenspiel beim zweiten Match der 50-%-Malus), kein Cashout zwischendurch:
+  Basis):** zwei Personen (Initiator + Partner), Anfangswallets je 1.000 CU,
+  Gruppenvermögen vor Eintritt 2.000 CU. **Eintritt:** Gebühr
+  `getArenaFee(2000)` = 250 + 1 % von 2.000 = **270 CU** (node-verifiziert),
+  gezogen **einmal** aus dem Wallet des Initiators (§Eintritt oben) - der
+  Partner zahlt nichts. Wallets nach Eintritt: Initiator **730**, Partner
+  **1.000**. Vorgegebene Beispiel-Basis 100 CU (SL-Ermessen dieses Laufs),
+  Tier 2 (×1,5), First-Win-Slot für dieses Tier bereits verbraucht
+  (Bonuspriorität greift nicht in diesem Beispiel). Beispiel-Matchreward
+  **150 CU je Person** (100 × 1,5). Zwei gewonnene Matches gegen
+  **unterschiedliche Gegnertypen** (also kein Diminishing-Malus in diesem
+  Beispiel; bei zweimal demselben Typ griffe laut §Zusammenspiel beim
+  zweiten Match der 50-%-Malus), kein Cashout zwischendurch:
   - Match 1: +150 CU je Person -> `pending_rewards.cu` (Alternative A,
     Gruppensumme) steigt von 0 auf **300** (150 + 150).
   - Match 2: +150 CU je Person -> `pending_rewards.cu` steigt auf **600**
     (300 + 300).
   - Cashout: bei zwei gleich beteiligten Personen wird die Gruppensumme
-    hälftig persönlich gebankt - **je 300 CU** Cashout-Delta pro Person,
-    Endwallets je 1.000 + 300 = **1.300 CU**. Die 150/300/600 CU sind reine
-    Beispielwerte für dieses Rechenbeispiel, **keine** neue globale
-    Basisprämie.
+    hälftig persönlich gebankt - **je 300 CU** Cashout-Delta pro Person.
+    Endwallets: Initiator 730 + 300 = **1.030 CU**, Partner 1.000 + 300 =
+    **1.300 CU** - unterschiedlich, weil nur der Initiator die
+    Eintrittsgebühr zahlte; offenes Pending danach **0**. Die
+    150/300/600-CU-Zwischenstände sind reine Beispielwerte für dieses
+    Rechenbeispiel, **keine** neue globale Basisprämie.
+- **Asymmetrisches Gegenbeispiel (UNIT-1b, Pflichtbeispiel - ergänzt
+  UNIT-1, ersetzt es nicht):** Basis 100, Tier 2 (×1,5), zwei **neue**
+  Gegnertypen (kein Diminishing), zwei Siege, Push-Mult 1.
+  - Ausgangsstand A First-Win 2/3, B First-Win 3/3 (Tier 2): Match-Ansprüche
+    A **225** (First-Win-Slot noch offen: 150 × 1,5 CU), dann **150**
+    (Slot jetzt 3/3, kein Bonus mehr) -> **Anspruch A 375**. B hat für
+    dieses Tier bereits 3/3, beide Matches ohne Bonus je **150** ->
+    **Anspruch B 300**. Gruppensumme **675**.
+  - Spiegelung (A 3/3, B 2/3 vor der Serie): A beide Matches ohne Bonus je
+    150 -> **Anspruch A 300**; B Match 1 mit offenem Slot **225**, Match 2
+    ohne Bonus **150** -> **Anspruch B 375**. Ebenfalls Summe **675**,
+    Endzähler beider Figuren 3/3, gleiche Typenliste, unveränderte Wallets
+    seit Eintritt.
+  - **Kernaussage:** Summe (675), Endzähler (3/3 beide), Typenliste und
+    Wallet-Historie unterscheiden die **richtigen persönlichen Ansprüche
+    nicht mehr** - 375/300 und 300/375 sind an der Gruppensumme allein
+    nicht erkennbar. Der persönliche Anspruch MUSS im Träger
+    (`logs.notes[]`, s. unten) je Figur unterscheidbar erhalten bleiben.
 - **Persönliche Vorstände (UNIT-2):** `arena.first_wins`, `defeated_types`
   und Karrierewerte sind **figurgebunden**. Ein gemeinsamer
   `pending_rewards`-Topf darf die **persönlichen** Zähler (First-Win-Slots,
@@ -2167,6 +2194,32 @@ Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
   Präzedenzfall für künftige Läufe. Eine neue **globale** Balanceformel
   braucht eine explizit gekennzeichnete Produktentscheidung (PR), keine
   stille Ableitung aus einem einzelnen gespielten Beispiel.
+- **Persönliche Pending-Ansprüche (Träger, F4):** Die Gruppensumme in
+  `arena.pending_rewards.cu` bleibt ein einzelnes Feld (Alternative A
+  oben), ist aber die **Summe eigener**, aus persönlichen
+  First-Win-/Typenständen berechneter Ansprüche - gleiche Teilnahme
+  bedeutet NICHT gleiche Auszahlung (s. UNIT-1b oben). Solange Pending
+  offen ist, wird der konkrete eigene Anspruch über einen kompakten
+  Eintrag in `logs.notes[]` (kanonischer Träger, Cap **24**, s.
+  `systems/gameflow/speicher-fortsetzung.md`; keine neue Top-Level-/
+  Arena-Struktur, kein Schemaumbau, keine Item-Typrestriktion)
+  nachweisbar erhalten:
+  1. Während Pending offen ist, bleibt der eigene CU-Anspruch mit
+     bestehender stabiler Figuren-ID (`character.id`/`characters[].id`
+     gemäß tatsächlichem Export - kein neues Character-Feld) sowie
+     Contract-/Checkpointbezug nachweisbar.
+  2. Beim Cashout wird genau dieser eigene Betrag **einmal** gebucht;
+     die Gruppensumme wird NICHT pro Person erneut ausgezahlt und NICHT
+     nach bloßer Teamgröße geteilt.
+  3. Persönliche Exporte enthalten den eigenen Anspruch, keine erfundenen
+     fremden Karriere-/Bonusstände; ein neuer Chat kann ihn ohne alten
+     Chatlog zuordnen; gemeinsame Kontrollsummen werden beim
+     Mehrfachimport NICHT summiert.
+  4. Load/Export bucht nichts; nach erledigtem Cashout gilt derselbe
+     Anspruch durch erneutes Laden/Exportieren NICHT wieder als offen.
+  5. Offene Ansprüche bleiben bei zulässiger Logverdichtung erhalten;
+     fehlende Altbelege werden NICHT geraten, nullgesetzt, pauschal
+     halbiert oder handediert - die Informationslücke bleibt sichtbar.
 
 #### Match, Run und Karriere {#arena-match-run-karriere}
 
@@ -2178,7 +2231,14 @@ Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
   oder 2:1 steht. Ein abgeschlossener, **belohnter** Run verbraucht **genau
   einen** Slot von `arena.rewarded_runs_this_contract` (`+= 1`, nie `+= 2`)
   und zählt als **genau ein** Missionsäquivalent - unabhängig davon, ob die
-  Serie 2:0 oder 2:1 ausging.
+  Serie 2:0 oder 2:1 ausging. **Slotzeitpunkt (PR-Entscheidung, keine
+  Originalquelle legt dies ausdrücklich fest):** Der Slot wird **beim
+  Banken/Cashout** der gewonnenen Serie verbraucht, nicht bereits beim
+  Matchsieg - Slotverbrauch und Bankzeitpunkt sind getrennte, aber
+  gekoppelte Ereignisse (der Slot wird durch das Banken belegt). Eine
+  gepushte, noch nicht gebankte Serie verbraucht keinen Slot und sichert
+  keinen Karrieregewinn; geht sie vor dem Banken verloren (push→Verlust),
+  bleibt sie ohne Slot und ohne Karrieregewinn.
 - **Cashout:** die Entscheidung, Pending-Rewards nach einem gewonnenen Run
   sicher zu banken (Alternative: Push in eine weitere Serie, siehe
   Showdown-Regel oben).
@@ -2189,7 +2249,7 @@ Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
 Daraus folgt für die Persistenzfelder:
 
 - `arena.wins_player`/`arena.wins_opponent` sind der **Serienstand** der
-  gerade laufenden oder zuletzt abgeschlossenen Serie (0-2/3). Sie werden
+  gerade laufenden oder zuletzt abgeschlossenen Serie (0-2 Siege pro Seite, höchstens drei Matches). Sie werden
   **pro Run auf 0 zurückgesetzt** und sind **kein** Karriere-Summenzähler.
   Ein persönlicher Altsieg einer einzelnen Figur darf den gemeinsamen,
   geteilten Serienstand der aktuellen Gruppe nicht künstlich erhöhen (z. B.

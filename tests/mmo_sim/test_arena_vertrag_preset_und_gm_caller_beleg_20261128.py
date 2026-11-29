@@ -40,6 +40,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,7 @@ for _p in list(sys.path):
         sys.path.remove(_p)
 
 from mmo_sim.adapters.gm_owui import GmOwuiTransport  # noqa: E402
+from _full_v7_fixture import full_v7_save  # noqa: E402
 
 _PRESET_ID = "zeitriss-arena-vertrag-r1-test"
 
@@ -415,6 +417,169 @@ class TestRealSyncCallerPatchesExistingPresetIdempotently(unittest.TestCase):
                 "Ein zweiter Sync ohne weitere Aenderung darf KEINEN erneuten "
                 f"Presetpatch ausloesen (Idempotenz, WIRE-2). Output: {second_output}",
             )
+
+
+
+# -----------------------------------------------------------------------
+# N2-Erhaltungstest (Nachzug r2): persoenliche Pending-Anspruche ueber
+# logs.notes[] eindeutig erhalten (F4). Reiner Transport-/Struktur-Test:
+# belegt NUR, dass ein kompakter, eindeutig gekennzeichneter Eintrag im
+# bestehenden Traeger logs.notes[] (Cap 24, kein neues Feld/Schema) Owner
+# (character.id), Anspruch, Contract-/Checkpointbezug und Status transportiert
+# und bei Mehrfachimport nicht doppelt summiert wird -- KEIN Nachweis, dass
+# eine spielende KI-SL dies tatsaechlich befolgt (kein Live-Arenalauf, keine
+# bezahlte Inferenz, keine echten Saves). Format/Parser sind reiner
+# Testcode fuer dieses Nachzug-Beispiel, keine Produktlogik in runtime.js.
+# -----------------------------------------------------------------------
+
+_ARENA_PENDING_NOTE_RE = re.compile(
+    r"^ARENA-PENDING char_id=(?P<char_id>\S+) contract=(?P<contract>\S+) "
+    r"checkpoint=(?P<checkpoint>\S+) status=(?P<status>\S+) "
+    r"amount_cu=(?P<amount_cu>\d+)$"
+)
+
+
+def _make_arena_pending_note(char_id, contract, checkpoint, status, amount_cu):
+    """Testhelper: kompakter, eindeutig gekennzeichneter logs.notes[]-Eintrag
+    fuer einen offenen persoenlichen Arena-Pending-Anspruch (F4-Traeger,
+    keine neue Top-Level-/Arena-Struktur, kein Schemaumbau)."""
+    return (
+        f"ARENA-PENDING char_id={char_id} contract={contract} "
+        f"checkpoint={checkpoint} status={status} amount_cu={amount_cu}"
+    )
+
+
+def _parse_arena_pending_notes(notes):
+    """Testhelper: extrahiert alle ARENA-PENDING-Eintraege aus logs.notes[];
+    ignoriert alles andere (z. B. gemeinsame Flavor-/Kontrollsummen-Notizen)."""
+    parsed = []
+    for entry in notes:
+        match = _ARENA_PENDING_NOTE_RE.match(entry)
+        if match:
+            data = match.groupdict()
+            data["amount_cu"] = int(data["amount_cu"])
+            parsed.append(data)
+    return parsed
+
+
+def _prune_notes(notes, cap=24):
+    """Testhelper: Save-Groessenbudget-Pruning fuer logs.notes (SF ~468 "logs.notes
+    max 24", "die neuesten Eintraege bleiben erhalten")."""
+    return notes[-cap:] if len(notes) > cap else list(notes)
+
+
+class TestArenaPendingPersonalClaimsPreservedViaLogsNotes(unittest.TestCase):
+    """N2-Erhaltungstest (F4): persoenliche Pending-Anspruche bleiben ueber
+    logs.notes[] je Figur eindeutig unterscheidbar erhalten -- auch bei den
+    zwei Pflicht-Asymmetriefaellen 375/300 und 300/375 bei gleicher
+    Gruppensumme 675 (UNIT-1b, gameplay/kampagnenstruktur.md), und
+    gemeinsame Kontrollsummen werden beim Mehrfachimport nicht doppelt
+    addiert."""
+
+    _CONTRACT = "contract-2026-11-29-arena-r2"
+    _CHECKPOINT = "checkpoint-04"
+
+    def test_asymmetric_run_a375_b300_claims_distinguishable_via_notes(self):
+        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
+        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
+        save_a["logs"]["notes"].append(_make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
+        ))
+        save_b["logs"]["notes"].append(_make_arena_pending_note(
+            "CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300,
+        ))
+
+        claims_a = _parse_arena_pending_notes(save_a["logs"]["notes"])
+        claims_b = _parse_arena_pending_notes(save_b["logs"]["notes"])
+        self.assertEqual(len(claims_a), 1)
+        self.assertEqual(len(claims_b), 1)
+        self.assertEqual(claims_a[0]["char_id"], "CHR-A-TEST")
+        self.assertEqual(claims_a[0]["amount_cu"], 375)
+        self.assertEqual(claims_a[0]["status"], "open")
+        self.assertEqual(claims_a[0]["contract"], self._CONTRACT)
+        self.assertEqual(claims_a[0]["checkpoint"], self._CHECKPOINT)
+        self.assertEqual(claims_b[0]["char_id"], "CHR-B-TEST")
+        self.assertEqual(claims_b[0]["amount_cu"], 300)
+        # Gleiche Teilnahme (Contract/Checkpoint) != gleiche Auszahlung.
+        self.assertNotEqual(claims_a[0]["amount_cu"], claims_b[0]["amount_cu"])
+        self.assertEqual(claims_a[0]["amount_cu"] + claims_b[0]["amount_cu"], 675)
+
+    def test_mirrored_asymmetric_run_a300_b375_claims_distinguishable_via_notes(self):
+        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
+        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
+        save_a["logs"]["notes"].append(_make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300,
+        ))
+        save_b["logs"]["notes"].append(_make_arena_pending_note(
+            "CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
+        ))
+
+        claims_a = _parse_arena_pending_notes(save_a["logs"]["notes"])
+        claims_b = _parse_arena_pending_notes(save_b["logs"]["notes"])
+        self.assertEqual(claims_a[0]["amount_cu"], 300)
+        self.assertEqual(claims_b[0]["amount_cu"], 375)
+        self.assertEqual(claims_a[0]["amount_cu"] + claims_b[0]["amount_cu"], 675)
+        # Die Spiegelung darf nicht mit dem ersten Fall verwechselbar sein --
+        # derselbe Owner (CHR-A-TEST) traegt in den zwei Faellen einen
+        # unterscheidbaren Anspruch (375 vs. 300).
+        self.assertNotEqual(claims_a[0]["amount_cu"], 375)
+
+    def test_personal_claim_survives_notes_cap_pruning(self):
+        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
+        flavor_notes = [f"Flavor-Notiz #{i}: unwichtiger HQ-Smalltalk." for i in range(30)]
+        pending_note = _make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375,
+        )
+        save_a["logs"]["notes"] = flavor_notes + [pending_note]
+        self.assertEqual(len(save_a["logs"]["notes"]), 31)
+
+        pruned = _prune_notes(save_a["logs"]["notes"], cap=24)
+        self.assertEqual(len(pruned), 24)
+        claims = _parse_arena_pending_notes(pruned)
+        self.assertEqual(len(claims), 1, "offener persoenlicher Anspruch darf beim "
+                          "zulaessigen Logverdichten (Cap 24) nicht verschwinden")
+        self.assertEqual(claims[0]["amount_cu"], 375)
+
+    def test_banked_status_no_longer_counts_as_open_after_cashout(self):
+        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
+        save_a["logs"]["notes"].append(_make_arena_pending_note(
+            "CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "banked", 375,
+        ))
+        claims = _parse_arena_pending_notes(save_a["logs"]["notes"])
+        open_claims = [c for c in claims if c["status"] == "open"]
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(len(open_claims), 0, "nach Cashout gilt der Anspruch nicht "
+                          "mehr als offen (kein erneutes Buchen durch simples "
+                          "Laden/Exportieren)")
+
+    def test_shared_group_sum_control_note_not_double_counted_on_multi_import(self):
+        """Gemeinsame Kontrollsummen (Flavor-Notiz, die 675 nennt) duerfen beim
+        Mehrfachimport beider Personal-Saves NICHT zusaetzlich zu den eigenen
+        ARENA-PENDING-Anspruechen aufsummiert werden."""
+        shared_flavor = "Gruppenrueckblick: gemeinsame Arena-Serie, Gruppensumme 675 CU (geteilter Kontext)."
+        save_a = full_v7_save("CHR-A-TEST", name="Aria", wallet=1000.0)
+        save_b = full_v7_save("CHR-B-TEST", name="Boro", wallet=1000.0)
+        save_a["logs"]["notes"] = [
+            shared_flavor,
+            _make_arena_pending_note("CHR-A-TEST", self._CONTRACT, self._CHECKPOINT, "open", 375),
+        ]
+        save_b["logs"]["notes"] = [
+            shared_flavor,
+            _make_arena_pending_note("CHR-B-TEST", self._CONTRACT, self._CHECKPOINT, "open", 300),
+        ]
+
+        # Mehrfachimport: beide Personal-Saves gleichzeitig eingelesen.
+        imported_notes = save_a["logs"]["notes"] + save_b["logs"]["notes"]
+        self.assertEqual(imported_notes.count(shared_flavor), 2, "Flavor-Notiz liegt "
+                          "bei beiden Personen vor (gemeinsame Erinnerung).")
+
+        claims = _parse_arena_pending_notes(imported_notes)
+        total = sum(c["amount_cu"] for c in claims)
+        self.assertEqual(len(claims), 2, "nur die zwei eigenen ARENA-PENDING-Eintraege, "
+                          "die Flavor-Notiz wird vom Parser ignoriert")
+        self.assertEqual(total, 675, "Gruppensumme entsteht einmal aus der Summe der "
+                          "eigenen Anspruche, nicht durch Mitzaehlen der geteilten "
+                          "Kontrollsummen-Notiz")
 
 
 if __name__ == "__main__":

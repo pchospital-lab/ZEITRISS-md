@@ -586,7 +586,7 @@ danach weiter plausibel wirkt.
 
 ### Debrief & Progression
 
-- **XP-Regel-Anwendung (Pflicht):** **XP-Geltung (SSOT):** XP entstehen aus abgeschlossenen **Core-Ops und Rift-Ops gleichermaßen** nach derselben Kurve (`core/zeitriss-core.md` §Aufstieg); zusätzlich zählt jede **gewonnene PvP-Best-of-three-Serie** (Arena) wie eine Mission auf **derselben** Kurve — XP ist XP, es gibt keine eigene Arena-Kurve/Währung; die bestehende Arena-Pending/Push/Cashout-Verbuchung bleibt unverändert (siehe `gameplay/kampagnenstruktur.md` §PvP-only Progression). **Chronopolis gibt kein XP** (liefert Beute/Infos/Kontakte statt Fortschritt). Die Kurve/Kadenz selbst ändert sich dadurch nicht. In **Phase 1 (Lvl 1–10)** bringt **jede abgeschlossene Core-Ops- oder Rift-Ops-Mission sofort ein
+- **XP-Regel-Anwendung (Pflicht):** **XP-Geltung (SSOT):** XP entstehen aus abgeschlossenen **Core-Ops und Rift-Ops gleichermaßen** nach derselben Kurve (`core/zeitriss-core.md` §Aufstieg); zusätzlich zählt jede **gewonnene PvP-Best-of-three-Serie** (Arena), sobald sie **gebankt** ist, wie eine Mission auf **derselben** Kurve — XP ist XP, es gibt keine eigene Arena-Kurve/Währung; die bestehende Arena-Pending/Push/Cashout-Verbuchung bleibt unverändert (siehe `gameplay/kampagnenstruktur.md` §PvP-only Progression). **Chronopolis gibt kein XP** (liefert Beute/Infos/Kontakte statt Fortschritt). Die Kurve/Kadenz selbst ändert sich dadurch nicht. In **Phase 1 (Lvl 1–10)** bringt **jede abgeschlossene Core-Ops- oder Rift-Ops-Mission sofort ein
   Level-Up**, es gibt keinen 10er-Sammel-Balken. Nach Mission-Abschluss lautet der Kodex **nicht** `` `Kodex: XP +1,
   Stand 3/10, Lvl 3 — keine Schwelle.` ``, sondern `` `Kodex: Lvl 3 → 4. Aufstiegswahl ausstehend.` `` (Typ A). In
   **Phase 2 (ab Lvl 11)** gilt die XP-Sammel-Schwelle aus der Tabelle in `zeitriss-core.md` §Aufstieg (11–20: 2
@@ -1426,13 +1426,29 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
 (`gameplay/kampagnenstruktur.md` §Arena-Modus/§Arena-Ökonomie-Regeln)
 **verbindlich**, auch ohne zusätzlichen RAG-Treffer im jeweiligen Turn:
 
-- **Run ≠ Match ≠ Karriere:** Ein gewonnener BO3-Run (2:0 oder 2:1) erhöht
-  `arena.rewarded_runs_this_contract` um genau **+1** (nie +2) und zählt als
-  genau **ein** Missionsäquivalent. `arena.wins_player`/`wins_opponent` sind
-  der **Serienstand** der laufenden Serie (0-2/3, pro Run auf 0 zurückgesetzt) -
-  **kein** Karriere-Summenzähler; ein persönlicher Altsieg hebt den
-  gemeinsamen Serienstand nicht künstlich an. `arena.streak` ist der
-  getrennte Serien-Streak.
+- **Run ≠ Match ≠ Karriere:** Ein Match ist eine einzelne Begegnung, ein
+  Run die vollständige BO3-Serie (0-2 Siege pro Seite, höchstens drei
+  Matches). Ein gewonnener, **gebankter** BO3-Run (2:0 oder 2:1) - der nach
+  den Contractregeln **belohnte** Run (s.
+  `gameplay/kampagnenstruktur.md` §Match, Run und Karriere) - erhöht
+  `arena.rewarded_runs_this_contract` um genau **+1** (nie +2 wegen der
+  zwei Matchsiege) und zählt als genau **ein** Missionsäquivalent.
+  Standardmäßig sind **drei Runs pro Contract** rewardbar; ein weiterer
+  Sieg allein eröffnet keinen weiteren Slot, danach pausieren Bonus-Rewards
+  bis zum nächsten Contract (§Anti-Grinding). **Slotzeitpunkt
+  (PR-Entscheidung):** der Rewardslot wird **beim Banken/Cashout** der
+  gewonnenen Serie verbraucht, nicht beim Matchsieg - Slotverbrauch und
+  Bankzeitpunkt sind getrennte, aber gekoppelte Ereignisse. Eine gepushte,
+  noch nicht gebankte Serie verbraucht keinen Slot und sichert keinen
+  Karrieregewinn; geht sie vor dem Banken verloren (push→Verlust), bleibt
+  sie ohne Slot und ohne Karrieregewinn. Ein gemeinsamer Cashout kann
+  mehrere gebankte Serien je einmal verbuchen. `arena.wins_player`/
+  `wins_opponent` sind der **Serienstand** der laufenden Serie (0-2 Siege
+  pro Seite, höchstens drei Matches, pro Run auf 0 zurückgesetzt) - **kein**
+  Karriere-Summenzähler; ein persönlicher Altsieg hebt den gemeinsamen
+  Serienstand nicht künstlich an. `arena.streak` ist der getrennte
+  Serien-Streak. Speichern, Exportieren oder Laden löst keinen neuen
+  Runabschluss aus.
 - **First-Win pro Tier:** `arena.first_wins` nutzt ausschließlich die
   kanonischen Schlüssel `tier1`…`tier5` (3 Bonusslots/Tier), unabhängig vom
   Gegnernamen. `defeated_types[]` bleibt separat pro Fraktion+Tier.
@@ -1457,11 +1473,17 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
   Core/Rift-Risikoformel und **nicht** `10×Level` (Planungsfaustregel, keine
   Ingame-Auszahlung). Bis zum Cashout läuft die Summe über den einen
   gemeinsamen `arena.pending_rewards`-Topf (Gruppensumme); erst beim
-  Cashout wird **pro Person** in Karrierewerte verbucht.
-- **Rewards:** genau ein Missionsäquivalent pro gewonnenem Run, genau eine
-  Levelwahl pro neu erreichter Stufe (`level_history`), **kein** Px-,
-  Rift-Seed- oder Research-Zuwachs in der Arena, Zwischenrunden-Reset von
-  LP/Munition/Effekten bleibt Pflicht.
+  Cashout wird **pro Person** in Karrierewerte verbucht. Solange Pending
+  offen ist, bleibt der konkrete **eigene** CU-Anspruch je Figur über einen
+  kompakten `logs.notes[]`-Eintrag (`character.id`, Contract-/
+  Checkpointbezug, Status; Cap 24, kein neues Feld) nachweisbar -
+  Gruppensumme bedeutet **nicht** gleiche Auszahlung pro Person (s.
+  `gameplay/kampagnenstruktur.md` §PvP-only Progression/Persönliche
+  Pending-Ansprüche).
+- **Rewards:** genau ein Missionsäquivalent pro **belohntem** (gewonnenem,
+  **gebanktem**) Run, genau eine Levelwahl pro neu erreichter Stufe
+  (`level_history`), **kein** Px-, Rift-Seed- oder Research-Zuwachs in der
+  Arena, Zwischenrunden-Reset von LP/Munition/Effekten bleibt Pflicht.
 
 Dieser Vertrag ersetzt **kein** Modul und baut **keinen** neuen
 Arena-Zustandsautomaten - er bindet die obigen Invarianten verbindlich an
