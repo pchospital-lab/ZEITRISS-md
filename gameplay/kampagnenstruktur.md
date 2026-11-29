@@ -1962,10 +1962,18 @@ Visoreinblendungen nur als dünne Linien; sobald das Tor in die Combat-Zone
 öffnet, "setzen" sich MR-Waffen und Fahrzeuge sauber auf die realen Rigs.
 
 1. **Eintritt:** Der Arenabesuch kostet **250 CU plus 1 % des Gruppenvermögens**
-   (Summe aller Wallets). Kodex zieht den Betrag aus dem **Wallet des
-   eintretenden Charakters** (`characters[].wallet`); reicht das Wallet nicht,
-   ist der Eintritt gesperrt (vorher per CU-Übergabe zusammenlegen). Legacy-
-   `economy.*` bleibt reiner Importpfad.
+   (Summe aller Wallets). Das ist eine **einzige flache Formel** (`250 + 1 % ×
+   Gruppenvermögen`) - **keine** nach Vermögenshöhe gestaffelte Mehrfachrate
+   (1 %/2 %/3 % o. Ä.) und nicht zu verwechseln mit dem weiter unten
+   beschriebenen Gegner-Tier-Multiplikator der **Belohnungsformel** (der
+   bemisst CU-**Rewards**, nicht die Eintritts-**Gebühr**). Die gesamte
+   Eintrittsgebühr wird **einmal vor dem Abzug** auf ganze CU gerundet;
+   genau halbe CU werden **aufgerundet** - eine aktuelle PR-Entscheidung
+   (F1/N1), keine rückwirkend bewiesene Altregel: 6.045 CU Gruppenvermögen
+   -> 310,45 -> **310** CU; 6.050 CU -> 310,50 -> **311** CU. Kodex zieht den
+   Betrag aus dem **Wallet des eintretenden Charakters** (`characters[].wallet`);
+   reicht das Wallet nicht, ist der Eintritt gesperrt (vorher per CU-Übergabe
+   zusammenlegen). Legacy-`economy.*` bleibt reiner Importpfad.
    Vor dem Start legen die Teilnehmenden ihre gewünschte Teamgröße fest.
 2. **Szenario-Setup:** Kodex zieht das Arenenszenario aus
    `kreative-generatoren-missionen.md#missions-generator` und beschreibt die
@@ -2012,10 +2020,19 @@ auch HQ-Szenen den Standard-Kernschutz führen.
 
 **Mode-Reset nach Arena-Exit:** Beim Start setzt `arenaStart()` den
 Kampagnenmodus temporär auf `pvp` und merkt den alten Wert in
-`arena.previous_mode`. Beim Verlassen stellt `arenaEnd()` den
-Ursprungsmodus (`preserve`/`trigger`/`mixed`) wieder her und leert
-`arena.previous_mode`. Fehlt `previous_mode` (z. B. bei Legacy-Saves), fällt
-der Reset auf `mixed` zurück. Arena ist **kein** dauerhafter Kampagnenmodus.
+`arena.previous_mode`. Beim Verlassen stellt `arenaExit()` (Runtime-Helfer,
+vormals in dieser Doku fälschlich `arenaEnd()` genannt) den Ursprungsmodus
+wieder her und leert `arena.previous_mode`.
+
+`arena.previous_mode` speichert ausschließlich den **vorherigen
+Kampagnenmodus** und ist eine geschlossene Domäne:
+`preserve` | `trigger` | `mixed` oder leer (geleert nach erfolgreichem
+Exit) — **niemals** eine Teamgröße oder Gruppenform (`duo`/`squad`/o. Ä.).
+Ein Wert außerhalb dieser Domäne (z. B. aus einem fehlerhaften Legacy-/
+SL-Export) gilt als ungültig und wird beim Restore **nicht** übernommen;
+der Reset fällt dann - wie bei fehlendem `previous_mode` (z. B. bei
+Legacy-Saves) - auf `mixed` zurück. Arena ist **kein** dauerhafter
+Kampagnenmodus.
 
 Die PvP-Arena eignet sich als vollwertiger Karrierepfad, um Kampffertigkeiten zu testen oder Rivalitäten
 zwischen Fraktionen auszutragen, ohne die Zeitlinie zu gefährden. Das
@@ -2084,8 +2101,223 @@ Arena-CU = Basis-CU × Gegner-Tier-Multiplikator
 | Tier 4      | ×2,5          | 250 CU                  |
 | Tier 5      | ×3,0          | 300 CU                  |
 
-Die Basis-CU richten sich nach dem Durchschnittslevel der Spielenden
-(analog zur regulären CU-Formel).
+Die Basis-CU sind ein **vorab erklärtes, begrenztes SL-Ermessen**
+(orientiert am Durchschnittslevel der Spielenden, s. §Arena-Modus Schritt 3)
+- **nicht** dieselbe Formel wie reguläre Core/Rift-Rewards (die sind
+risikobasiert: 400/500/600 × Ergebnis × Seed × Hazard, ohne Levelableitung)
+und **nicht** die Planungsfaustregel `10×Level` aus der Währungs-SSOT (dort
+ausdrücklich keine Ingame-Auszahlung). Ein belegter Level->Arena-Basis-
+Rechenweg existiert in den Regelquellen nicht; ein in einem konkreten Lauf
+situativ gewählter fester Betrag (s. Duo-Beispiel unten) ist historisches
+Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
+
+**Rewardbasis, Einheit und SL-Ermessen (verbindlich):**
+
+- **Basis:** Die Belohnungsformel (Basis-CU × Gegner-Tier-Multiplikator,
+  inkl. First-Win/Diminishing) greift **pro gewonnenem Match** innerhalb
+  der laufenden BO3-Serie - nicht erst einmalig pro ganzer Serie. Das
+  separate, serien-granulare Maß ist `rewarded_runs_this_contract`
+  (ein belohnter Run = eine gewonnene UND gebankte Serie, s. §Match, Run und Karriere)
+  und läuft **zusätzlich**, nicht alternativ.
+- **Einheit:** CU/XP/Ruf werden **pro teilnehmender Person** verbucht
+  (`characters[].xp`, figurgebundenes Wallet). Bis zum Cashout laufen die
+  Beträge über den **einen gemeinsamen** `arena.pending_rewards`-Topf der
+  Gruppe; erst beim Cashout wird in persönliche Karrierewerte verbucht
+  (s. §PvP-only Progression unten) - kein stiller Gruppen-Gesamttopf danach.
+- **`arena.pending_rewards.cu`-Einheit (PR-Produktentscheidung, F4/N4 -
+  die Originale legen dies nicht eindeutig fest):** zwei numerisch
+  unterscheidbare Alternativen.
+  - **A (gewählt):** der gespeicherte Zahlenwert ist die **Gruppensumme**
+    aller noch nicht gebankten Personenansprüche der laufenden Pending-Serie.
+  - **B (verworfen):** der gespeicherte Zahlenwert ist ein **einzelner
+    Je-Person-Betrag**, der beim Cashout zusätzlich mit der Teamgröße
+    multipliziert würde.
+  - **Empfehlung: A.** `arena.pending_rewards` ist laut Persistenzvertrag
+    ein einzelnes Feld (kein Array je Person); A kommt beim Cashout ohne
+    zusätzliche, bisher nicht persistierte Teamgrößenreferenz aus. Keine
+    doppelte Auszahlung, keine stille Halbierung.
+- **Vollständiges Duo-Beispiel (UNIT-1, Beispielwerte - keine neue globale
+  Basis):** zwei Personen (Initiator + Partner), Anfangswallets je 1.000 CU,
+  Gruppenvermögen vor Eintritt 2.000 CU. **Eintritt:** Gebühr
+  `getArenaFee(2000)` = 250 + 1 % von 2.000 = **270 CU** (node-verifiziert),
+  gezogen **einmal** aus dem Wallet des Initiators (§Eintritt oben) - der
+  Partner zahlt nichts. Wallets nach Eintritt: Initiator **730**, Partner
+  **1.000**. Vorgegebene Beispiel-Basis 100 CU (SL-Ermessen dieses Laufs),
+  Tier 2 (×1,5), First-Win-Slot für dieses Tier bereits verbraucht
+  (Bonuspriorität greift nicht in diesem Beispiel). Beispiel-Matchreward
+  **150 CU je Person** (100 × 1,5). Zwei gewonnene Matches gegen
+  **unterschiedliche Gegnertypen** (also kein Diminishing-Malus in diesem
+  Beispiel; bei zweimal demselben Typ griffe laut §Zusammenspiel beim
+  zweiten Match der 50-%-Malus), kein Cashout zwischendurch:
+  - Match 1: +150 CU je Person -> `pending_rewards.cu` (Alternative A,
+    Gruppensumme) steigt von 0 auf **300** (150 + 150).
+  - Match 2: +150 CU je Person -> `pending_rewards.cu` steigt auf **600**
+    (300 + 300).
+  - Cashout: bei zwei gleich beteiligten Personen wird die Gruppensumme
+    hälftig persönlich gebankt - **je 300 CU** Cashout-Delta pro Person.
+    Endwallets: Initiator 730 + 300 = **1.030 CU**, Partner 1.000 + 300 =
+    **1.300 CU** - unterschiedlich, weil nur der Initiator die
+    Eintrittsgebühr zahlte; offenes Pending danach **0**. Die
+    150/300/600-CU-Zwischenstände sind reine Beispielwerte für dieses
+    Rechenbeispiel, **keine** neue globale Basisprämie.
+- **Asymmetrisches Gegenbeispiel (UNIT-1b, Pflichtbeispiel - ergänzt
+  UNIT-1, ersetzt es nicht):** Basis 100, Tier 2 (×1,5), zwei **neue**
+  Gegnertypen (kein Diminishing), zwei Siege, Push-Mult 1.
+  - Ausgangsstand A First-Win 2/3, B First-Win 3/3 (Tier 2): Match-Ansprüche
+    A **225** (First-Win-Slot noch offen: 150 × 1,5 CU), dann **150**
+    (Slot jetzt 3/3, kein Bonus mehr) -> **Anspruch A 375**. B hat für
+    dieses Tier bereits 3/3, beide Matches ohne Bonus je **150** ->
+    **Anspruch B 300**. Gruppensumme **675**.
+  - Spiegelung (A 3/3, B 2/3 vor der Serie): A beide Matches ohne Bonus je
+    150 -> **Anspruch A 300**; B Match 1 mit offenem Slot **225**, Match 2
+    ohne Bonus **150** -> **Anspruch B 375**. Ebenfalls Summe **675**,
+    Endzähler beider Figuren 3/3, gleiche Typenliste, unveränderte Wallets
+    seit Eintritt.
+  - **Kernaussage:** Summe (675), Endzähler (3/3 beide), Typenliste und
+    Wallet-Historie unterscheiden die **richtigen persönlichen Ansprüche
+    nicht mehr** - 375/300 und 300/375 sind an der Gruppensumme allein
+    nicht erkennbar. Der persönliche Anspruch MUSS im Träger
+    (`logs.notes[]`, s. unten) je Figur unterscheidbar erhalten bleiben.
+- **Persönliche Vorstände (UNIT-2):** `arena.first_wins`, `defeated_types`
+  und Karrierewerte sind **figurgebunden**. Ein gemeinsamer
+  `pending_rewards`-Topf darf die **persönlichen** Zähler (First-Win-Slots,
+  besiegte Typen, Karriere-CU) NICHT aus der gemeinsamen Matchhistorie
+  überschreiben oder in ein fremdes Save kopieren - gleiche UND
+  unterschiedliche Tierstände beider Figuren bleiben unabhängig bestehen,
+  auch wenn beide an denselben Matches teilnahmen.
+- **SL-Ermessen und seine Grenze:** Der konkrete Basis-CU-Betrag ist das
+  oben beschriebene begrenzte, vorab erklärte SL-Ermessen (orientiert am
+  Durchschnittslevel), nicht die reguläre Core/Rift-Formel. Ein in einem
+  konkreten Lauf situativ gewählter fester Betrag (z. B. eine runde Zahl CU
+  je Match und Person, wie im Duo-Beispiel) ist ein **historisches
+  SL-Ermessen für diesen einen Lauf**, keine neue globale Norm und kein
+  Präzedenzfall für künftige Läufe. Eine neue **globale** Balanceformel
+  braucht eine explizit gekennzeichnete Produktentscheidung (PR), keine
+  stille Ableitung aus einem einzelnen gespielten Beispiel.
+- **Persönliche Pending-Ansprüche (Träger, F4):** Die Gruppensumme in
+  `arena.pending_rewards.cu` bleibt ein einzelnes Feld (Alternative A
+  oben), ist aber die **Summe eigener**, aus persönlichen
+  First-Win-/Typenständen berechneter Ansprüche - gleiche Teilnahme
+  bedeutet NICHT gleiche Auszahlung (s. UNIT-1b oben). Solange Pending
+  offen ist, wird der konkrete eigene Anspruch über einen kompakten
+  Eintrag in `logs.notes[]` (kanonischer Träger, Cap **24**, s.
+  `systems/gameflow/speicher-fortsetzung.md`; keine neue Top-Level-/
+  Arena-Struktur, kein Schemaumbau, keine Item-Typrestriktion)
+  nachweisbar erhalten:
+  1. Während Pending offen ist, bleibt der eigene CU-Anspruch mit
+     bestehender stabiler Figuren-ID (`character.id`/`characters[].id`
+     gemäß tatsächlichem Export - kein neues Character-Feld) sowie
+     Contract-/Checkpointbezug nachweisbar.
+  2. Beim Cashout wird genau dieser eigene Betrag **einmal** gebucht;
+     die Gruppensumme wird NICHT pro Person erneut ausgezahlt und NICHT
+     nach bloßer Teamgröße geteilt.
+  3. Persönliche Exporte enthalten den eigenen Anspruch, keine erfundenen
+     fremden Karriere-/Bonusstände; ein neuer Chat kann ihn ohne alten
+     Chatlog zuordnen; gemeinsame Kontrollsummen werden beim
+     Mehrfachimport NICHT summiert.
+  4. Load/Export bucht nichts; nach erledigtem Cashout gilt derselbe
+     Anspruch durch erneutes Laden/Exportieren NICHT wieder als offen.
+  5. Offene Ansprüche bleiben bei zulässiger Logverdichtung erhalten;
+     fehlende Altbelege werden NICHT geraten, nullgesetzt, pauschal
+     halbiert oder handediert - die Informationslücke bleibt sichtbar.
+  6. **Konkretes Notizformat (aktuelle PR-Vertragspräzisierung für
+     reguläre neue Exporte; keine Änderung alter Saves):** Der Eintrag ist
+     ein String mit festem Präfix `ARENA-PENDING` und einem JSON-Objekt als
+     Textinhalt - vermeidet unklare Leerzeichen in IDs und verengt
+     `amount_cu` nicht künstlich auf Ganzzahlen:
+     ```text
+     ARENA-PENDING {"char_id":"CHR-A-TEST","contract":"CONTRACT-TEST","checkpoint":"CHECKPOINT-TEST","status":"open","amount_cu":375}
+     ```
+     Feldbindung: `char_id` ← `characters[].id` der eigenen Figur;
+     `contract` ← tatsächlicher `arena.contract_id`; `checkpoint` ←
+     vorhandenes `arena.resume_token`, soweit tatsächlich gesetzt. Ist es
+     `null` oder leer, übernimmt `checkpoint` die regulär vergebene `save_id`
+     des ersten persönlichen HQ-Exports dieses offenen Anspruchs. Der einmal
+     gebundene Bezug bleibt für denselben Anspruch bei späteren Exporten und
+     nach seiner Buchung unverändert (kein neuer ID-Generator; spätere Exporte
+     duplizieren einen offenen Anspruch NICHT als neuen); `amount_cu` =
+     eigener regelgerechter Betrag nach Regel 1-5 oben; `status` ∈ `open`
+     (noch nicht gebucht) / `banked` (derselbe bereits einmal gebuchte
+     Anspruch, Regel 2 oben). `meta/masterprompt_v6.md` bindet dieses
+     Format verbindlich am Pending-Anker; `systems/gameflow/speicher-
+     fortsetzung.md` verweist am F4-Träger auf denselben Vertrag statt ein
+     zweites Format zu definieren.
+
+#### Match, Run und Karriere {#arena-match-run-karriere}
+
+Vier Begriffe mit eigener, nicht austauschbarer Bedeutung:
+
+- **Match:** ein einzelner gewonnener/verlorener Showdown (ein Sieg oder
+  eine Niederlage innerhalb der laufenden BO3-Serie).
+- **Run:** die **ganze BO3-Serie**. Ein Run endet, sobald eine Seite 2:0
+  oder 2:1 steht. Ein abgeschlossener, **belohnter** Run verbraucht **genau
+  einen** Slot von `arena.rewarded_runs_this_contract` (`+= 1`, nie `+= 2`)
+  und zählt als **genau ein** Missionsäquivalent - unabhängig davon, ob die
+  Serie 2:0 oder 2:1 ausging. **Slotzeitpunkt (PR-Entscheidung, keine
+  Originalquelle legt dies ausdrücklich fest):** Der Slot wird **beim
+  Banken/Cashout** der gewonnenen Serie verbraucht, nicht bereits beim
+  Matchsieg - Slotverbrauch und Bankzeitpunkt sind getrennte, aber
+  gekoppelte Ereignisse (der Slot wird durch das Banken belegt). Eine
+  gepushte, noch nicht gebankte Serie verbraucht keinen Slot und sichert
+  keinen Karrieregewinn; geht sie vor dem Banken verloren (push→Verlust),
+  bleibt sie ohne Slot und ohne Karrieregewinn.
+- **Gemeinsamer Cashout mit mehreren gewonnenen Pending-Serien
+  (Komponenten-/Zuordnungsregel; aktuelle PR-Entscheidung, keine
+  Originalquelle legt dies ausdrücklich fest):** Beim gemeinsamen Cashout
+  werden die gewonnenen, bislang ungebankten Serien in Abschlussreihenfolge
+  gegen die noch freien Contractslots (`arena.rewarded_runs_this_contract`,
+  Cap 3, s. §Anti-Grinding: Cooldown) gewertet. Als **slot-belohnt** zählen
+  höchstens die Serien, für die zum Zeitpunkt dieses Cashouts ein Slot frei
+  ist; genau diese Serien erhalten je **einen** Slotverbrauch (`+= 1`) sowie
+  je **ein** Missionsäquivalent samt Training-XP-Herkunftslabel (s.
+  §PvP-only Progression) und je einen Arena-Ruf-/Ladder-Tick auf der
+  normalen Kurve. Weitere, in derselben Wertung nicht mehr slot-belohnte
+  Serien erzeugen **weder** einen zusätzlichen Slotverbrauch **noch** ein
+  weiteres Missionsäquivalent **noch** einen weiteren Ruf-/Ladder-Tick.
+  Speichern/Exportieren/Laden wiederholt diese Wertung nicht.
+  **Restreward komponentenweise:** Basis-CU (inkl. eines ggf. nach
+  §Diminishing Returns greifenden 50-%-Malus), First-Win-Zuschlag und der
+  während eines Push laufend gewonnene Matchanteil (Push-Anteil) bleiben
+  davon unberührt - sie entstehen weiterhin **pro gewonnenem Match** wie
+  bisher im gemeinsamen `arena.pending_rewards.cu`-Topf bzw. im
+  persönlichen Anspruch (s. §Persönliche Pending-Ansprüche) und werden beim
+  Cashout wie gewohnt **einmal** gebankt, unabhängig davon, ob die
+  zugehörige Serie einen freien Slot erhielt - **kein** stilles globales
+  Abschalten dieser CU-Komponenten. Nur Missionsäquivalent,
+  Training-XP-Herkunftslabel sowie Arena-Ruf/Ladder sind an den freien Slot
+  gekoppelt und bleiben für nicht-slot-belohnte Serien aus.
+  **Gegenfälle:** Stand 0 + zwei gewonnene Serien -> zwei der drei freien Slots belegt, beide
+  slot-belohnt (2 Missionsäquivalente, 2 Ruf-/Ladder-Ticks, volle CU beider
+  Serien). Stand 2 + zwei gewonnene Pending-Serien -> genau **ein** Slot
+  frei, die zuerst abgeschlossene Serie wird slot-belohnt (1
+  Missionsäquivalent, 1 Ruf-/Ladder-Tick), die zweite Serie bleibt ohne
+  weiteren Slot/Missionsäquivalent/Ruf-Tick, ihre Basis-CU/First-Win/
+  Diminishing/Push-Anteil werden trotzdem gebankt. Stand 3 + eine weitere
+  gewonnene Serie -> **kein** neuer Slot (Cap bereits ausgeschöpft, die
+  Bonuspause nach §Anti-Grinding: Cooldown greift für Missionsäquivalent/
+  Training-XP/Ruf/Ladder), die Serie bankt weiterhin ihre Basis-CU/
+  First-Win/Diminishing/Push-Anteil.
+- **Cashout:** die Entscheidung, Pending-Rewards nach einem gewonnenen Run
+  sicher zu banken (Alternative: Push in eine weitere Serie, siehe
+  Showdown-Regel oben).
+- **Karrierewerte:** dauerhafte, über Runs hinweg akkumulierte Figurenwerte
+  (`characters[].xp`, Arena-Ruf/Ladder, `arena.banked_rewards`). Diese
+  summieren sich; sie sind **nicht** dasselbe Feld wie der Serienstand.
+
+Daraus folgt für die Persistenzfelder:
+
+- `arena.wins_player`/`arena.wins_opponent` sind der **Serienstand** der
+  gerade laufenden oder zuletzt abgeschlossenen Serie (0-2 Siege pro Seite, höchstens drei Matches). Sie werden
+  **pro Run auf 0 zurückgesetzt** und sind **kein** Karriere-Summenzähler.
+  Ein persönlicher Altsieg einer einzelnen Figur darf den gemeinsamen,
+  geteilten Serienstand der aktuellen Gruppe nicht künstlich erhöhen (z. B.
+  auf 3:0) - der Serienstand gehört der laufenden Serie, nicht der
+  Einzelfigur-Historie.
+- `arena.streak` ist der **Serien-Streak** (Folge gewonnener Runs in Folge),
+  getrennt von Matchzählern und von Karrieresummen. Beim Auswerten eines
+  Runs **nicht blind alle drei Werte** (Serienstand, Streak,
+  Karriere-Summe) **auf denselben Wert setzen** - jedes Feld hat seine
+  eigene Semantik und eigene Reset-Regel.
 
 #### Anti-Grinding: Cooldown
 
@@ -2117,7 +2349,13 @@ Paradoxon-/Rift-Ökonomie:
 - Arena vergibt **nie** Px und **nie** Rift-Seeds.
 - Gebankte Cashouts vergeben **Training-XP als Herkunftslabel**, die beim Verbuchen
   als normales `characters[].xp` zählen, plus **Missionsäquivalent**
-  (1 erfolgreicher Contract-Cashout = 1 Missionsäquivalent).
+  (genau ein Missionsäquivalent pro belohntem Run = gewonnener, gebankter
+  BO3-Serie; s. §Match, Run und Karriere). Werden mehrere Serien gepusht und
+  erst am Ende gebankt, zählt jede **slot-belohnte** gebankte Serie als
+  eigenes Missionsäquivalent; ein Cashout-Event kann also mehrere
+  Missionsäquivalente buchen, aber **höchstens so viele wie beim Cashout
+  freie Contractslots vorhanden waren** (Komponenten-/Zuordnungsregel s.
+  §Match, Run und Karriere).
 - Level-Ups laufen über dieselbe Pflichtlogik wie überall:
   genau eine Wahl pro neuem Level und persistenter Eintrag in `level_history`.
 - Arena-Cashouts dürfen CU, Arena-Ruf, Training-XP und Ladder-Fortschritt vergeben;
@@ -2129,6 +2367,13 @@ Wiederholte Siege gegen **denselben Gegnertyp** (gleiche Fraktion + Tier)
 bringen ab dem zweiten Sieg nur noch **50 % der regulären Belohnung**.
 Kodex trackt die Typen in `arena.defeated_types[]` und setzt die Liste
 beim Episodenwechsel zurück.
+
+Dieser Codeblock bildet **ausschließlich den Unterfall ohne offenen
+First-Win-Slot** für das jeweilige Tier ab (reiner Repeat-Malus, isoliert
+betrachtet). Ist für dieses Tier noch ein First-Win-Slot offen, hat
+First-Win **Vorrang** (s. §Zusammenspiel unten) und dieser Malus wird in
+dem Fall NICHT angewendet - der Block allein ist kein vollständiger
+Rewardrechner.
 
 ```typescript
 const reward = base_cu * tier_multi;
@@ -2143,7 +2388,29 @@ return reward;
 
 Die **ersten 3 Arena-Siege pro Gegner-Tier** gewähren einen einmaligen
 Bonus von **+50 % CU** auf die reguläre Belohnung. Kodex speichert
-abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3).
+abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3) - der
+First-Win-Zähler hängt **am Tier**, nicht am Gegnernamen/-typ.
+`defeated_types[]` (Diminishing Returns, s. o.) bleibt separat **pro
+Fraktion+Tier** geführt; beide Zähler sind unabhängige Felder mit
+unterschiedlicher Schlüsselung.
+
+**Kanonische Tier-Schlüssel:** `arena.first_wins` wird ausschließlich mit
+den Schlüsseln `tier1`, `tier2`, `tier3`, `tier4`, `tier5` geführt (passend
+zu den 5 Gegner-Tiers der Belohnungsformel oben). Eine neue
+Gegner**bezeichnung** innerhalb desselben Tiers (z. B. ein anderer
+Simulanten-Typ bei gleichem Tier) erzeugt **keine** zusätzlichen
+First-Win-Slots - der Schlüssel ist der Tier, nicht der Name.
+
+**Legacy-Labels:** Ältere Saves können First-Win-Zähler noch unter
+freien/alten Bezeichnungen führen (z. B. einen Namen statt `tierN`). Diese
+Daten bleiben erhalten und werden **nicht automatisch** auf einen
+kanonischen `tierN`-Schlüssel migriert oder fusioniert - eine aus dem Namen
+**erratene** Tierzuordnung ist keine verlässliche Grundlage. Ebenso **keine
+pauschale Nullsetzung** eines unklaren Altlabels und **kein** zusätzlicher
+Bonus "zur Sicherheit". Ist die Tierzuordnung eines Altlabels nicht
+eindeutig aus vorhandenen, strukturierten Daten (z. B. `defeated_types`
+desselben Kontexts) ableitbar, bleibt sie als **Unklarheit** stehen und
+wird so behandelt - nicht als entschiedener Fall.
 
 | Sieg Nr. (pro Tier) | Bonus      |
 | ------------------- | ---------- |
@@ -2152,9 +2419,12 @@ abgeschlossene Tiers in `arena.first_wins[tier]` (Zähler 0-3).
 
 > **Zusammenspiel:** Diminishing Returns und First-Win-Bonus laufen deterministisch:
 > 1) Basis-Reward nach Tier berechnen.
-> 2) Wenn für dieses Tier noch ein First-Win-Slot offen ist, gilt First-Win und
->    der Repeat-Malus wird ignoriert.
-> 3) Nur ohne First-Win greift der 50-%-Repeat-Malus bei bereits besiegtem Gegnertyp.
+> 2) Wenn für dieses Tier (kanonischer Schlüssel `tierN`) noch ein
+>    First-Win-Slot offen ist, hat First-Win **Vorrang**: der Repeat-Malus
+>    wird in diesem Fall vollständig ignoriert, auch wenn `defeated_types[]`
+>    denselben Gegnertyp bereits enthält.
+> 3) Nur wenn für dieses Tier **kein** First-Win-Slot mehr offen ist, greift
+>    der 50-%-Repeat-Malus bei bereits besiegtem Gegnertyp (`defeated_types[]`).
 > 4) Push-Multiplikator wird zuletzt auf **pending** Rewards angewandt.
 
 ## Chronopolis - Freier Infiltrationslauf

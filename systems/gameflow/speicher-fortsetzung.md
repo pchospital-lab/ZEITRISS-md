@@ -118,7 +118,7 @@ HQ-Hub-Router des frischen Spielkontexts.
   7. **Chronopolis-Schleusen-Debrief → freie HQ-Phase**: Post-Chronopolis-
      Sync. Macro: `save_sync_post_chrono()`.
   8. **Arena-Match-Debrief → freie HQ-Phase**: Post-Match-Sync (nach
-     `banked_rewards`-Buchung). Macro: `save_sync_post_arena()`.
+     `banked_rewards`-Buchung, ausschließlich bei Cashout). Macro: `save_sync_post_arena()`.
 - **Handover-Ablauf** (an jedem Sync-Punkt identisch):
   1. **In-Fiction-Beat** (1–4 Sätze passend zum Übergangstyp — z. B.
      Sync-Station, Heimkehr-Andocken, Schleusen-Verriegelung,
@@ -1537,7 +1537,7 @@ Raumwechsel `mode: debrief → hq`:
   Tür auf nach Schritt 5 (Reset/Stabilisierung). Kein Standard-Loot-/XP-/ITI-Flow,
   weil Chronopolis-Assets über `arc.hooks` und Funde gebucht werden.
 - **Arena/PvP-Debrief** (Match-Debrief): 4 Schritte Kurzform — Match-Recap →
-  `arena.banked_rewards`-Buchung → ITI-Ruf-Delta (falls getriggert) → HQ-Menü.
+  `arena.banked_rewards`-Buchung (ausschließlich bei Cashout, s. §Match-Debrief Schritt 2) → ITI-Ruf-Delta (falls getriggert) → HQ-Menü.
   Tür auf nach Schritt 3 (ITI-Ruf-Delta). Kein separater XP/Level-Up-Flow im Match-Debrief; die PvP-XP läuft über die bestehende Pending/Cashout-Verbuchung auf der normalen XP-Kurve (§PvP-only Progression). Falls kein ITI-Ruf-Delta anfällt,
   reicht der Abschluss von Schritt 2.
 
@@ -1623,8 +1623,11 @@ Nach einem Arena-Match folgt ein kompakter Match-Debrief (`mode="debrief"` für 
 der Sequenz):
 
 1. **Match-Recap** — Ergebnis, Gegnertyp, Streak-Update.
-2. **`arena.banked_rewards`-Buchung** — `pending_rewards` in `banked_rewards` überführen,
-   `first_wins`/`defeated_types` ggf. fortschreiben.
+2. **`arena.banked_rewards`-Buchung** — ausschließlich bei **Cashout**
+   (Spielerentscheidung „banken" statt „push"): `pending_rewards` in
+   `banked_rewards` überführen, `first_wins`/`defeated_types` ggf.
+   fortschreiben. Bei **Push** bleibt die Serie in `pending_rewards`
+   offen; kein automatischer Übertrag nach jedem Match.
 3. **ITI-Ruf-Delta** (optional, nur bei Trigger wie `first_win` pro Gegnertyp).
    **Tür-auf-Trigger** sobald dieser Schritt abgeschlossen oder nicht angefallen ist.
 4. **HQ-Menü** (bereits `mode="hq"`) — Spieler kehrt ins HQ-Router zurück, `!save`
@@ -1632,6 +1635,17 @@ der Sequenz):
 
 Der Match-Debrief enthält **keine** sofortige Level-Up-Wahl; die aus der Arena verdiente PvP-XP und die fällige Stufenwahl werden über die bestehende Pending/Cashout-Verbuchung vor der HQ-Save-Freigabe abgewickelt (§PvP-only Progression). Ein Save während aktiver Queue/Match bleibt blockiert bis
 zum Abschluss des Match-Debriefs.
+
+**Persönlicher Pending-Träger (F4):** Für offene, noch nicht gebankte
+persönliche CU-Ansprüche nutzt der Match-Debrief denselben Träger wie die
+übrigen persönlichen Deltas (§Pro-ID-Projektion statt Root-Kopie oben,
+Cap siehe `logs.notes` max 24): einen kompakten Eintrag in `logs.notes[]`
+im **selben** kanonischen `ARENA-PENDING {...}`-Format, das
+`gameplay/kampagnenstruktur.md` §Persönliche Pending-Ansprüche Regel 6
+festlegt (kein Zweitformat hier) - keine neue Top-Level-/Arena-Struktur,
+kein Schemaumbau. Load/Export bucht dabei nichts; nach erledigtem Cashout
+gilt derselbe Anspruch durch erneutes Laden/Exportieren nicht wieder als
+offen.
 
 ### Gruppenregel bei Todesfällen (Core/Rift/Chronopolis)
 
