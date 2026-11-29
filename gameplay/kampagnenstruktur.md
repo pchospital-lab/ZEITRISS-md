@@ -1966,7 +1966,11 @@ Visoreinblendungen nur als dünne Linien; sobald das Tor in die Combat-Zone
    Gruppenvermögen`) - **keine** nach Vermögenshöhe gestaffelte Mehrfachrate
    (1 %/2 %/3 % o. Ä.) und nicht zu verwechseln mit dem weiter unten
    beschriebenen Gegner-Tier-Multiplikator der **Belohnungsformel** (der
-   bemisst CU-**Rewards**, nicht die Eintritts-**Gebühr**). Kodex zieht den
+   bemisst CU-**Rewards**, nicht die Eintritts-**Gebühr**). Die gesamte
+   Eintrittsgebühr wird **einmal vor dem Abzug** auf ganze CU gerundet;
+   genau halbe CU werden **aufgerundet** - eine aktuelle PR-Entscheidung
+   (F1/N1), keine rückwirkend bewiesene Altregel: 6.045 CU Gruppenvermögen
+   -> 310,45 -> **310** CU; 6.050 CU -> 310,50 -> **311** CU. Kodex zieht den
    Betrag aus dem **Wallet des eintretenden Charakters** (`characters[].wallet`);
    reicht das Wallet nicht, ist der Eintritt gesperrt (vorher per CU-Übergabe
    zusammenlegen). Legacy-`economy.*` bleibt reiner Importpfad.
@@ -2097,8 +2101,15 @@ Arena-CU = Basis-CU × Gegner-Tier-Multiplikator
 | Tier 4      | ×2,5          | 250 CU                  |
 | Tier 5      | ×3,0          | 300 CU                  |
 
-Die Basis-CU richten sich nach dem Durchschnittslevel der Spielenden
-(analog zur regulären CU-Formel).
+Die Basis-CU sind ein **vorab erklärtes, begrenztes SL-Ermessen**
+(orientiert am Durchschnittslevel der Spielenden, s. §Arena-Modus Schritt 3)
+- **nicht** dieselbe Formel wie reguläre Core/Rift-Rewards (die sind
+risikobasiert: 400/500/600 × Ergebnis × Seed × Hazard, ohne Levelableitung)
+und **nicht** die Planungsfaustregel `10×Level` aus der Währungs-SSOT (dort
+ausdrücklich keine Ingame-Auszahlung). Ein belegter Level->Arena-Basis-
+Rechenweg existiert in den Regelquellen nicht; ein in einem konkreten Lauf
+situativ gewählter fester Betrag (s. Duo-Beispiel unten) ist historisches
+Einzelfall-SL-Ermessen, keine neue globale Balanceformel.
 
 **Rewardbasis, Einheit und SL-Ermessen (verbindlich):**
 
@@ -2113,15 +2124,49 @@ Die Basis-CU richten sich nach dem Durchschnittslevel der Spielenden
   Beträge über den **einen gemeinsamen** `arena.pending_rewards`-Topf der
   Gruppe; erst beim Cashout wird in persönliche Karrierewerte verbucht
   (s. §PvP-only Progression unten) - kein stiller Gruppen-Gesamttopf danach.
-- **SL-Ermessen und seine Grenze:** Der konkrete CU-Betrag pro Level/Tier
-  folgt der bestehenden regulären CU-Formel (s. o.) - dort hat die SL
-  üblichen Ermessensspielraum (z. B. bei Schwierigkeit/Szenario). Ein in
-  einem konkreten Lauf situativ gewählter fester Betrag (z. B. eine runde
-  Zahl CU je Match und Person) ist ein **historisches SL-Ermessen für
-  diesen einen Lauf**, keine neue globale Norm und kein Präzedenzfall für
-  künftige Läufe. Eine neue **globale** Balanceformel braucht eine explizit
-  gekennzeichnete Produktentscheidung (PR), keine stille Ableitung aus
-  einem einzelnen gespielten Beispiel.
+- **`arena.pending_rewards.cu`-Einheit (PR-Produktentscheidung, F4/N4 -
+  die Originale legen dies nicht eindeutig fest):** zwei numerisch
+  unterscheidbare Alternativen.
+  - **A (gewählt):** der gespeicherte Zahlenwert ist die **Gruppensumme**
+    aller noch nicht gebankten Personenansprüche der laufenden Pending-Serie.
+  - **B (verworfen):** der gespeicherte Zahlenwert ist ein **einzelner
+    Je-Person-Betrag**, der beim Cashout zusätzlich mit der Teamgröße
+    multipliziert würde.
+  - **Empfehlung: A.** `arena.pending_rewards` ist laut Persistenzvertrag
+    ein einzelnes Feld (kein Array je Person); A kommt beim Cashout ohne
+    zusätzliche, bisher nicht persistierte Teamgrößenreferenz aus. Keine
+    doppelte Auszahlung, keine stille Halbierung.
+- **Vollständiges Duo-Beispiel (UNIT-1, Beispielwerte - keine neue globale
+  Basis):** zwei Personen, Anfangswallets je 1.000 CU, vorgegebene
+  Beispiel-Basis 100 CU (SL-Ermessen dieses Laufs), Tier 2 (×1,5),
+  First-Win-Slot für dieses Tier bereits verbraucht (Bonuspriorität greift
+  nicht in diesem Beispiel). Beispiel-Matchreward **150 CU je Person**
+  (100 × 1,5). Zwei gewonnene Matches gegen **unterschiedliche Gegnertypen** (also kein Diminishing-Malus in diesem Beispiel; bei zweimal demselben Typ griffe laut §Zusammenspiel beim zweiten Match der 50-%-Malus), kein Cashout zwischendurch:
+  - Match 1: +150 CU je Person -> `pending_rewards.cu` (Alternative A,
+    Gruppensumme) steigt von 0 auf **300** (150 + 150).
+  - Match 2: +150 CU je Person -> `pending_rewards.cu` steigt auf **600**
+    (300 + 300).
+  - Cashout: bei zwei gleich beteiligten Personen wird die Gruppensumme
+    hälftig persönlich gebankt - **je 300 CU** Cashout-Delta pro Person,
+    Endwallets je 1.000 + 300 = **1.300 CU**. Die 150/300/600 CU sind reine
+    Beispielwerte für dieses Rechenbeispiel, **keine** neue globale
+    Basisprämie.
+- **Persönliche Vorstände (UNIT-2):** `arena.first_wins`, `defeated_types`
+  und Karrierewerte sind **figurgebunden**. Ein gemeinsamer
+  `pending_rewards`-Topf darf die **persönlichen** Zähler (First-Win-Slots,
+  besiegte Typen, Karriere-CU) NICHT aus der gemeinsamen Matchhistorie
+  überschreiben oder in ein fremdes Save kopieren - gleiche UND
+  unterschiedliche Tierstände beider Figuren bleiben unabhängig bestehen,
+  auch wenn beide an denselben Matches teilnahmen.
+- **SL-Ermessen und seine Grenze:** Der konkrete Basis-CU-Betrag ist das
+  oben beschriebene begrenzte, vorab erklärte SL-Ermessen (orientiert am
+  Durchschnittslevel), nicht die reguläre Core/Rift-Formel. Ein in einem
+  konkreten Lauf situativ gewählter fester Betrag (z. B. eine runde Zahl CU
+  je Match und Person, wie im Duo-Beispiel) ist ein **historisches
+  SL-Ermessen für diesen einen Lauf**, keine neue globale Norm und kein
+  Präzedenzfall für künftige Läufe. Eine neue **globale** Balanceformel
+  braucht eine explizit gekennzeichnete Produktentscheidung (PR), keine
+  stille Ableitung aus einem einzelnen gespielten Beispiel.
 
 #### Match, Run und Karriere {#arena-match-run-karriere}
 
@@ -2202,6 +2247,13 @@ Wiederholte Siege gegen **denselben Gegnertyp** (gleiche Fraktion + Tier)
 bringen ab dem zweiten Sieg nur noch **50 % der regulären Belohnung**.
 Kodex trackt die Typen in `arena.defeated_types[]` und setzt die Liste
 beim Episodenwechsel zurück.
+
+Dieser Codeblock bildet **ausschließlich den Unterfall ohne offenen
+First-Win-Slot** für das jeweilige Tier ab (reiner Repeat-Malus, isoliert
+betrachtet). Ist für dieses Tier noch ein First-Win-Slot offen, hat
+First-Win **Vorrang** (s. §Zusammenspiel unten) und dieser Malus wird in
+dem Fall NICHT angewendet - der Block allein ist kein vollständiger
+Rewardrechner.
 
 ```typescript
 const reward = base_cu * tier_multi;

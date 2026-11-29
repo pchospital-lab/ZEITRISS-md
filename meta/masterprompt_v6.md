@@ -1445,7 +1445,19 @@ Jeder Arena-Abschluss und `!save`-Export folgt der Arena-SSOT
   Merker geleert; ein Wert außerhalb der Domäne wird beim Restore nicht
   übernommen (Fallback `mixed`).
 - **Gebühr:** `250 + 1 %` des Ausgangs-Gruppenvermögens, flach - keine
-  gestaffelte Mehrfachrate. Bezahlt vom Initiator-Wallet, einmalig pro Run.
+  gestaffelte Mehrfachrate. Die gesamte Gebühr wird **einmal vor dem Abzug**
+  auf ganze CU gerundet, genau halbe CU **aufwärts** (6.045 CU -> 310,45 ->
+  310; 6.050 CU -> 310,50 -> 311) - aktuelle PR-Entscheidung, keine
+  rückwirkend bewiesene Altregel. Bezahlt vom Initiator-Wallet, einmalig
+  pro Run.
+- **Rewardbasis/Pending:** Arena-CU-Rewards fallen **pro gewonnenem Match,
+  pro Person** an (Basis-CU × Gegner-Tier-Multiplikator, First-Win/
+  Diminishing gemäß SSOT). Die Basis-CU sind **begrenztes, vorab erklärtes
+  SL-Ermessen** (orientiert am Durchschnittslevel) - **nicht** die
+  Core/Rift-Risikoformel und **nicht** `10×Level` (Planungsfaustregel, keine
+  Ingame-Auszahlung). Bis zum Cashout läuft die Summe über den einen
+  gemeinsamen `arena.pending_rewards`-Topf (Gruppensumme); erst beim
+  Cashout wird **pro Person** in Karrierewerte verbucht.
 - **Rewards:** genau ein Missionsäquivalent pro gewonnenem Run, genau eine
   Levelwahl pro neu erreichter Stufe (`level_history`), **kein** Px-,
   Rift-Seed- oder Research-Zuwachs in der Arena, Zwischenrunden-Reset von

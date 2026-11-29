@@ -61,6 +61,58 @@ function freshArenaRuntime({ mode = 'mixed', teamSize = 2, anchorBalance = 50000
   assert.strictEqual(rt.state.arena.fee, expectedFee, 'arena.fee muss die tatsaechlich gezogene Gebuehr spiegeln');
 })();
 
+// ── FEE-2: Rundungsgrenzfaelle, Halbfall ausdruecklich aufwaerts (F1/N1) ──
+// Erwartungen hart kodiert (KEIN Vergleich gegen getArenaFee als Testorakel
+// fuer sich selbst) - 6050 ist der kanonische Halbfall aus GENERAL-URTEIL.md.
+
+(function testFeeRoundingHalfCaseGoesUp(){
+  const rt = freshRuntime();
+  assert.strictEqual(rt.getArenaFee(6049), 310, '6049 -> 250+60,49=310,49 -> 310 (abwaerts, kein Halbfall)');
+  assert.strictEqual(rt.getArenaFee(6050), 311, '6050 -> 250+60,50=310,50 -> 311 (Halbfall MUSS aufwaerts runden)');
+  assert.strictEqual(rt.getArenaFee(6051), 311, '6051 -> 250+60,51=310,51 -> 311 (abwaerts auf naechste Ganzzahl)');
+})();
+
+// ── FEE-3: hohe Vermoegen bleiben auf der flachen 1%-Formel (keine Staffel) ──
+
+(function testFeeStaysFlatAtHighTreasury(){
+  const rt = freshRuntime();
+  assert.strictEqual(rt.getArenaFee(100050), 1251, '100050 -> 250+1000,50=1250,50 -> 1251, keine progressive Staffel');
+})();
+
+// ── FEE-4: echter arenaStart mit zwei synthetischen Wallets (Initiator + Team) ──
+
+(function testFeeDeductionAcrossTwoRealWallets(){
+  const rt = freshArenaRuntime({ anchorBalance: 5000 });
+  const roster = rt.build_wallet_roster();
+  const initiatorId = roster.roster[0].id;
+  const secondId = roster.roster[1].id;
+  rt.wallet_lookup()[secondId].balance = 1050;
+  const msg = rt.arenaStart({ teamSize: 2 });
+  assert.ok(/311 CU/.test(msg), 'Gebuehr-Meldung muss 311 CU nennen (6050 -> 310,50 -> 311)');
+  assert.strictEqual(rt.state.arena.fee, 311, 'arena.fee muss 311 sein (Treasury 5000+1050=6050)');
+  assert.strictEqual(rt.wallet_lookup()[initiatorId].balance, 4689, 'Initiator-Wallet muss die volle Gebuehr tragen (5000-311=4689)');
+  assert.strictEqual(rt.wallet_lookup()[secondId].balance, 1050, 'Zweites Wallet bleibt unberuehrt (Gebuehr nur aus Initiator-Wallet)');
+})();
+
+// ── FEE-5: zweiter Start waehrend aktiver Arena wird abgelehnt, kein Doppelabzug ──
+
+(function testSecondArenaStartWhileActiveIsRejected(){
+  const rt = freshArenaRuntime({ anchorBalance: 50000 });
+  rt.arenaStart({ teamSize: 2 });
+  const roster = rt.build_wallet_roster();
+  const anchorId = roster.roster[0].id;
+  const balanceAfterFirstStart = rt.wallet_lookup()[anchorId].balance;
+  assert.throws(
+    () => rt.arenaStart({ teamSize: 2 }),
+    /bereits aktiv/,
+    'Zweiter Start waehrend aktiver Arena muss verweigert werden'
+  );
+  assert.strictEqual(
+    rt.wallet_lookup()[anchorId].balance, balanceAfterFirstStart,
+    'Abgelehnter zweiter Start darf keine zweite Gebuehr abziehen'
+  );
+})();
+
 // ── A1/Serienstand: wins_player/wins_opponent sind Serienstand, kein Karrierezaehler ──
 
 (function testSeriesScoreResetsPerRunNotCareerAccumulator(){

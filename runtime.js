@@ -6801,15 +6801,19 @@ function getArenaFee(currency = 0){
     fee += taxable * bracket.rate;
     remaining -= taxable;
   }
-  // Rundung (PR-Entscheidung, Arena-Vertrag A4): Math.round statt des
-  // frueheren Math.floor - konsistent mit normalize_primary_currency()/
-  // normalize_wallet_record() (Wallet-Betraege sind im gesamten
-  // Economy-Modell ganzzahlig per Math.round, nirgends per Math.floor
-  // begruendet). getArenaFee(6045) === 310 (250 + 1 % von 6045 = 310,45,
-  // gerundet 310) - die Vorgabe 310,45 ist exakt die Vor-Rundungs-
-  // Zwischengroesse; eine echte fraktionale CU-Persistenz gibt es in
-  // diesem Wallet-Modell nirgends (writeArenaCurrency() rundet den
-  // Restbetrag ohnehin ueber normalize_primary_currency()).
+  // Rundung (PR-Entscheidung, Arena-Vertrag F1/N1): die GESAMTE Eintritts-
+  // gebuehr wird EINMAL vor dem Abzug auf ganze CU gerundet, exakt halbe CU
+  // aufwaerts (Math.round rundet .5 bereits aufwaerts) - getArenaFee(6045)
+  // === 310 (250 + 1 % von 6045 = 310,45, gerundet 310), getArenaFee(6050)
+  // === 311 (310,50 -> aufwaerts). Diese Ganzzahlregel ist eine PR-Entscheidung
+  // NUR fuer die Arena-Eintrittsgebuehr, keine rueckwirkend bewiesene Altregel.
+  // Math.round statt des frueheren Math.floor ist durch die vorhandene JS-
+  // Normalisierung (dieselbe Rundungsfunktion auch in
+  // normalize_primary_currency()/normalize_wallet_record()) technisch
+  // gestuetzt - das ist aber KEINE globale Produktinvariante: die v7-Schemas
+  // erlauben weiterhin `number` (nicht notwendig Integer) fuer Wallet-
+  // Balances und Arena-CU. Diese Funktion rundet nur die Gebuehr, nicht das
+  // gesamte Persistenzmodell.
   return Math.round(fee);
 }
 

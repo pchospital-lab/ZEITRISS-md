@@ -190,6 +190,56 @@ def _run_setup_against_fake(tmp: Path, client: _FakeOwuiApiClient):
         os.environ.update(saved_env)
 
 
+def _run_sync_against_fake(tmp: Path, client: _FakeOwuiApiClient):
+    """WIRE-2: derselbe Fake-/Env-Aufbau wie über run_setup oben, aber für den
+    echten inkrementellen Sync-Caller (scripts/setup.py:run_sync, CALLER-UND-CI.md
+    Zeile 4743–4758/4875–4975)."""
+    saved_env = dict(os.environ)
+    os.environ["OPENWEBUI_API_KEY"] = "test-key-not-a-secret"
+    os.environ["OPENWEBUI_URL"] = "http://127.0.0.1:8080"
+    try:
+        with mock.patch.object(setup_mod, "_auto_load_owui_env", return_value=False), \
+             mock.patch.object(setup_mod, "APIClient", return_value=client), \
+             mock.patch.object(setup_mod, "resolve_model_provider", return_value=("legacy", None, None)):
+            buf = __import__("io").StringIO()
+            exit_code = None
+            with redirect_stdout(buf), redirect_stderr(buf):
+                try:
+                    setup_mod.run_sync(tmp, _cfg_with_real_masterprompt(), {"assume_yes": True})
+                except SystemExit as exc:
+                    exit_code = exc.code
+            return exit_code, buf.getvalue()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+
+class _StatefulFakeOwuiApiClient(_FakeOwuiApiClient):
+    """WIRE-2: wie _FakeOwuiApiClient, aber get_model/upsert_model führen einen
+    echten serverseitigen Modellzustand je Preset-ID (Dict), damit ein zweiter
+    echter run_sync()-Lauf reale Idempotenz zeigen kann (0 erneute Presetpatches
+    ohne lokale Änderung) -- keine erfundene Funktion, die den erwarteten Text
+    selbst zusammensetzt."""
+
+    def __init__(self):
+        super().__init__()
+        self._models: dict[str, dict] = {}
+
+    def get_model(self, model_id):
+        model = self._models.get(model_id)
+        if model is None:
+            self.last_model_status = 404
+            return None
+        self.last_model_status = 200
+        return json.loads(json.dumps(model))
+
+    def upsert_model(self, payload):
+        self.upsert_calls.append(payload)
+        action = "updated" if payload["id"] in self._models else "created"
+        self._models[payload["id"]] = json.loads(json.dumps(payload))
+        return True, action
+
+
 class TestRealPresetCreationCallerCarriesNewArenaVertrag(unittest.TestCase):
     """(1) echter `run_setup`-Preset-Caller: der gelieferte Preset-
     Systemtext muss die neue Arena-Vertrag-Fassung tragen."""
@@ -279,10 +329,92 @@ class TestRealGmCallerBindsToSamePresetViaFakeTransport(unittest.TestCase):
             "Preset-Creation-Caller (run_setup) oben mit dem neuen Arena-"
             "Vertrag ausgestattet hat.",
         )
+        # WIRE-3: nicht nur die Modell-ID, auch die KB-ID des gesendeten Bodys
+        # pruefen (owui_client.py:say -> body["files"] = [{"type":"collection",
+        # "id": kb_id}]) -- der gebundene Preset muss BEIDE IDs tragen, nicht
+        # nur die Modell-ID.
+        posted_files = recorded_requests[0]["body"].get("files") or []
+        posted_kb_ids = [f.get("id") for f in posted_files if isinstance(f, dict)]
+        self.assertIn(
+            "kb-arena-vertrag-test-1", posted_kb_ids,
+            "Der echte GM-Caller muss dieselbe KB-ID ansprechen, die der "
+            "Preset-Creation-Caller oben verlinkt hat (nicht nur die Modell-ID).",
+        )
         self.assertEqual(result["content"], "Kodex: Arena initiiert (Fake-Transport-Antwort, kein echter Provider-Call).")
         # Ehrliche Grenze (s. Docstring/Report): dieser Test beweist die
         # Caller-/Preset-Bindung offline, NICHT, dass ein echtes Modell die
         # Arena-Regeln in einem echten Turn tatsaechlich befolgt.
+
+
+class TestRealSyncCallerPatchesExistingPresetIdempotently(unittest.TestCase):
+    """WIRE-2: echtes run_setup legt ein frisches Preset + Sync-Manifest an;
+    danach wird NUR der synthetische Remote-Presettext (im Fake-Serverzustand)
+    auf einen klaren Alttext zurueckgesetzt. Ein echter run_sync-Lauf muss den
+    aktuellen vollstaendigen Systemtext an DIESELBE Preset-ID patchen,
+    Basismodell/KB bleiben korrekt. Ein zweiter, unveraenderter run_sync-Lauf
+    darf KEINEN erneuten Presetpatch ausloesen (echte Idempotenz) -- masterprompt_
+    md5 ist dabei nur Pruefinfo (setup.py 4894-4898); der Beleg ist die
+    tatsaechliche Anzahl der upsert_model-Aufrufe, nicht ein Hashvergleich."""
+
+    def test_sync_pushes_full_current_text_once_then_stays_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = _build_isolated_repo(Path(tmp_name))
+            client = _StatefulFakeOwuiApiClient()
+
+            # 1) Echtes run_setup: legt das Preset frisch an (ein upsert_model-Aufruf).
+            exit_code, output = _run_setup_against_fake(tmp, client)
+            self.assertIsNone(exit_code, output)
+            self.assertEqual(len(client.upsert_calls), 1, output)
+            self.assertIn(_PRESET_ID, client._models)
+
+            # 2) NUR den synthetischen Remote-Presettext auf klaren Alttext setzen
+            #    (zustandsbehafteter Fake-Presetbestand -- kein echter Server,
+            #    aber ein echter, zwischen den Caller-Aufrufen persistenter Zustand).
+            stale_text = "ALT-PRESETTEXT (synthetisch veraltet, vor Arena-Vertrag-Nachzug)"
+            client._models[_PRESET_ID]["params"]["system"] = stale_text
+            self.assertEqual(client.get_model(_PRESET_ID)["params"]["system"], stale_text)
+
+            # 3) Echtes run_sync: muss den Drift erkennen und patchen.
+            sync_exit, sync_output = _run_sync_against_fake(tmp, client)
+            self.assertIsNone(sync_exit, sync_output)
+            self.assertEqual(
+                len(client.upsert_calls), 2,
+                "Der erste Sync nach Presettext-Drift muss genau EINEN neuen Presetpatch "
+                f"senden. Output: {sync_output}",
+            )
+
+            synced_payload = client.upsert_calls[-1]
+            self.assertEqual(synced_payload["id"], _PRESET_ID)
+            current_masterprompt = _MASTERPROMPT_REAL.read_text(encoding="utf-8")
+            self.assertEqual(
+                synced_payload["params"]["system"], current_masterprompt,
+                "run_sync muss den AKTUELLEN vollstaendigen Systemtext an dieselbe "
+                "Preset-ID uebertragen, nicht einen selbst zusammengesetzten Text.",
+            )
+            self.assertIn("Verbindlicher Arena-Abschluss-/Export-Vertrag", synced_payload["params"]["system"])
+            self.assertEqual(
+                synced_payload["base_model_id"], "deepseek/deepseek-v3.2",
+                "Basismodell muss beim Sync erhalten bleiben.",
+            )
+            synced_kb_ids = [
+                entry.get("id") for entry in (synced_payload["meta"].get("knowledge") or [])
+                if isinstance(entry, dict)
+            ]
+            self.assertIn(
+                "kb-arena-vertrag-test-1", synced_kb_ids,
+                "KB-Verknuepfung muss beim Sync erhalten bleiben.",
+            )
+
+            # 4) Zweiter, unveraenderter run_sync-Lauf: KEIN erneuter Presetpatch
+            #    (echte Idempotenz -- masterprompt_md5 allein ist nur Pruefinfo,
+            #    der Beleg ist die tatsaechliche upsert_model-Aufrufanzahl).
+            second_exit, second_output = _run_sync_against_fake(tmp, client)
+            self.assertIsNone(second_exit, second_output)
+            self.assertEqual(
+                len(client.upsert_calls), 2,
+                "Ein zweiter Sync ohne weitere Aenderung darf KEINEN erneuten "
+                f"Presetpatch ausloesen (Idempotenz, WIRE-2). Output: {second_output}",
+            )
 
 
 if __name__ == "__main__":
