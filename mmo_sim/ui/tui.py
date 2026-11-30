@@ -13311,8 +13311,9 @@ class TuiSession:
         if status.max_usd is not None:
             remaining = status.max_usd - status.usd_spent
             self._print(
-                f"Kosten (USD, additiv verbucht -- Sicherheitsreservierung + ggf. nachgebuchte "
-                f"tatsaechliche Mehrkosten, NIE erstattet bei Minderverbrauch): "
+                f"Kosten (USD, additiv verbucht -- Sicherheitsreservierung, nachgebuchte "
+                f"tatsaechliche Mehrkosten; zuverlaessig bekannter Minderverbrauch wird "
+                f"freigegeben, Unklares/Timeout bleibt reserviert): "
                 f"{status.usd_spent:.4f} / max. {status.max_usd:.4f} "
                 f"(verbleibend: {max(0.0, remaining):.4f})"
             )

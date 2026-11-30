@@ -58,22 +58,80 @@ def compute_turn_usd(usage: dict | None) -> float | None:
     `None` ("unknown", 03 §4 "Nicht beobachtbare Werte heissen unknown,
     nicht null") wenn die Adapterantwort keine auswertbaren Kosten-/Token-
     Angaben enthaelt. Meldet der Provider bereits eine ECHTE USD-Zahl
-    (`usage['usd']`/`usage['cost_usd']`/`usage['total_cost_usd']`), wird
-    DIESE uebernommen -- der synthetische Tarif ist nur der Offline-
-    Fallback aus Prompt-/Completion-Tokens (`result['usage']` aus dem
-    GM-/Persona-Transport-Vertrag, bisher ungenutzt verworfen)."""
+    (`usage['usd']`/`usage['cost_usd']`/`usage['total_cost_usd']`/
+    `usage['cost']`), wird DIESE uebernommen -- der synthetische Tarif ist
+    nur der Offline-Fallback aus Prompt-/Completion-Tokens (`result['usage']`
+    aus dem GM-/Persona-Transport-Vertrag, bisher ungenutzt verworfen).
+
+    BUDGET-NACHZUG (2026-11-30, Beobachtung 35 Requests real 3,0309165 USD
+    vs. synthetisch 35,49129975 USD): `usage['cost']` ist das reale
+    OpenRouter-Feld (`mmo_sim/adapters/persona_api.py` reicht `resp['usage']`
+    verbatim durch, s. dortigen Kommentar) -- OHNE diesen Schluessel fiel
+    JEDE reale Kostenangabe durch alle drei Alt-Schluessel und landete im
+    Token-Fallback (Faktor-12-17-Diskrepanz, kein Tarifproblem).
+    `usage['cost_details']['upstream_inference_cost']` ist in der
+    beobachteten Provider-Evidenz (`internal/qa/evidence/playtest-2026-03-0*`)
+    durchgaengig IDENTISCH zu `usage['cost']` -- EINE autoritative Realzahl,
+    kein zweiter addierbarer Betrag, deshalb hier NICHT zusaetzlich gelesen.
+
+    Jeder erkannte Schluessel wird gegen `_is_finite_number(val) and val>=0`
+    geprueft (vorher `isinstance(val, (int, float))`, was `bool` -- eine
+    `int`-Unterklasse -- und `NaN`/`Infinity` stillschweigend akzeptierte).
+    Ein ERKANNTER, aber ungueltiger Wert (bool/NaN/Infinity/negativ) liefert
+    sofort `None` (fail-closed wie "unknown") -- er faellt NICHT auf einen
+    anderen Kandidaten-Schluessel oder den Token-Fallback durch: eine
+    strukturell kaputte Realkosten-Angabe ist ein unklarer Abschluss, kein
+    Anlass, stillschweigend eine Synthetik-Schaetzung einzusetzen. Ein
+    EXPLIZITES `0`/`0.0` ist dagegen eine gueltige bekannte Nullkostenangabe
+    (ungleich fehlend/unbekannt) und wird normal als `0.0` zurueckgegeben."""
     if not usage:
         return None
-    for key in ("usd", "cost_usd", "total_cost_usd"):
+    for key in ("usd", "cost_usd", "total_cost_usd", "cost"):
+        if key not in usage:
+            continue
         val = usage.get(key)
-        if isinstance(val, (int, float)):
+        if _is_finite_number(val) and val >= 0:
             return float(val)
+        return None
     ptok = usage.get("prompt_tokens")
     ctok = usage.get("completion_tokens")
     if not isinstance(ptok, (int, float)) and not isinstance(ctok, (int, float)):
         return None
     price_in, price_out = _synthetic_prices()
     return (float(ptok or 0) / 1000.0) * price_in + (float(ctok or 0) / 1000.0) * price_out
+
+
+def real_turn_usd(usage: dict | None) -> float | None:
+    """BUDGET-NACHZUG (2026-11-30, B1, NO_GO_SCOPED_BUDGET_PROVENANCE-Nachzug):
+    reiner Realkosten-Ausschnitt aus `compute_turn_usd` (s. dessen Docstring)
+    -- OHNE den synthetischen Token-Fallback (dortige L96-101). Das vorzeichen-
+    behaftete Freigabe-/Nachbuchungsdelta in `request_ledger.finish_received`/
+    `settle_received` darf NUR auf einem tatsaechlich vom Provider gemeldeten
+    USD-Betrag beruhen, NIE auf einer Tarif-Schaetzung aus Tokenzahlen -- eine
+    Schaetzung ist keine reale Abrechnung und darf keine Reserve freigeben
+    oder nachbuchen.
+
+    Identische Schluessel-/Validierungslogik wie `compute_turn_usd` (erkannter
+    Schluessel aus `usd`/`cost_usd`/`total_cost_usd`/`cost`, `_is_finite_
+    number(val) and val >= 0`, explizites `0.0` gueltig als bekannte
+    Nullkostenangabe). Ein ERKANNTER, aber UNGUELTIGER Wert (bool/NaN/
+    Infinity/negativ) liefert `None` (fail-closed) -- kein Durchfallen auf
+    einen spaeteren Schluessel. Ist KEINER der vier Schluessel vorhanden
+    (Token-only-Usage, leeres/fehlendes `usage`), liefert dies ebenfalls
+    `None` -- anders als `compute_turn_usd` wird hier NIE auf den Token-
+    Tarif zurueckgefallen. Der Aufrufer behandelt `None` als unklaren
+    Abschluss: die in `begin()` gebuchte Reserve bleibt unveraendert
+    stehen, kein Delta, keine Buchung."""
+    if not usage:
+        return None
+    for key in ("usd", "cost_usd", "total_cost_usd", "cost"):
+        if key not in usage:
+            continue
+        val = usage.get(key)
+        if _is_finite_number(val) and val >= 0:
+            return float(val)
+        return None
+    return None
 
 
 def _is_finite_number(value: object) -> bool:
@@ -954,14 +1012,33 @@ def booked_reservation_amount(run_dir: str | Path, request_id: str) -> float | N
 def record_usd_delta(run_dir: str | Path, request_id: str, delta: float) -> None:
     """E5 (Auflage 5, MAIN-ENTSCHEIDUNG I2-Nachzug GM-Weg) + B1 (MAIN-
     KORREKTUR I2-Nacharbeit 2026-09-24, REVIEW-I2.md §3): bucht eine
-    NACHTRAEGLICHE Korrektur nach, wenn der real via `compute_turn_usd`
-    ermittelte Betrag die VOR dem Versand committete Reservierung
-    ueberschreitet (`core.request_ledger.finish_received`) -- rein additiv
-    auf `usd_spent`, OHNE `turns_used` erneut zu erhoehen (der Turn wurde
-    bereits in `begin()`/`record_turn_usage` gezaehlt, kein Doppel-
-    Anrechnen). Nie negativ aufgerufen (Aufrufer bucht nur `real > reserved`,
-    Case 05: 'Reservierung bleibt bei Antwortverlust/geringerem Verbrauch
-    erhalten, kein Refund').
+    NACHTRAEGLICHE, VORZEICHENBEHAFTETE Korrektur, wenn der real via
+    `compute_turn_usd` ermittelte Betrag von der VOR dem Versand committeten
+    Reservierung abweicht (`core.request_ledger.finish_received`/
+    `settle_received`) -- rein additiv auf `usd_spent`, OHNE `turns_used`
+    erneut zu erhoehen (der Turn wurde bereits in `begin()`/
+    `record_turn_usage` gezaehlt, kein Doppel-Anrechnen).
+
+    BUDGET-NACHZUG (2026-11-30, Eigenschaft 2 "nur unverbuchte moegliche
+    Belastung bleibt reserviert"): `delta` ist seit diesem Nachzug NICHT mehr
+    garantiert positiv -- der Aufrufer ruft dies jetzt fuer JEDES bekannte
+    `real_usd` auf (`real_usd - reserved_usd`), auch wenn `real_usd <
+    reserved_usd` (zuverlaessig bekannte GUENSTIGERE Kosten). Ein negatives
+    Delta gibt GENAU den unverbrauchten Reserveanteil DIESER EINEN Anfrage
+    frei -- niemals mehr, weil `delta` aus der je-Request gebuchten
+    `reserved_usd` abgeleitet ist, nie aus dem kumulierten `usd_spent`.
+    Case 05 (Antwortverlust/`real_usd is None`) bleibt UNVERAENDERT: der
+    Aufrufer berechnet dann gar kein Delta (`real_usd is None`), diese
+    Funktion wird fuer solche Faelle nicht aufgerufen -- konservativ
+    weiterhin reserviert, keine Freigabe auf Hoffnung.
+
+    Schutz gegen `usd_spent`-Unterlauf: das Ergebnis wird auf `0.0` als
+    Untergrenze geklemmt (s.u.). Mathematisch sollte dieser Fall nicht
+    eintreten (jede Reservierung wurde ueber `record_turn_usage` bereits
+    additiv in `usd_spent` gebucht, ein Delta gibt hoechstens denselben
+    Betrag wieder frei), die Klemme ist eine zusaetzliche defensive
+    Absicherung gegen einen beschaedigten/fremd manipulierten Stand, keine
+    erwartete Betriebsbedingung.
 
     No-op NUR in zwei EXPLIZIT legitimen Faellen: (1) `not delta` -- es gibt
     gar nichts zu buchen; (2) `request_id` steht bereits in
@@ -1013,7 +1090,8 @@ def record_usd_delta(run_dir: str | Path, request_id: str, delta: float) -> None
         reconciled = []
     if request_id in reconciled:
         return
-    data["usd_spent"] = data.get("usd_spent", 0.0) + delta
+    new_usd_spent = data.get("usd_spent", 0.0) + delta
+    data["usd_spent"] = new_usd_spent if new_usd_spent > 0.0 else 0.0
     reconciled.append(request_id)
     data["reconciled_request_ids"] = reconciled
     _atomic_write_json(status_path, data)
