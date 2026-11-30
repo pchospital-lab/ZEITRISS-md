@@ -43,7 +43,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from mmo_sim.core import request_ledger, store  # noqa: E402
 from mmo_sim.core.admission import (  # noqa: E402
-    compute_turn_usd,
     read_admission_block,
     write_test_profile,
 )
@@ -198,12 +197,22 @@ def test_i2_write_failure_between_received_and_accounted_keeps_reservation_commi
     Datensatz ZWEIMAL (state=received, dann state=accounted). Ein
     simulierter Schreibfehler GENAU zwischen diesen beiden Schritten darf
     (1) die bereits in `begin()` committete `turns_used`-Reservierung NICHT
-    verlieren/doppelt anrechnen -- `usd_spent` wird dabei auf die bekannten
-    Realkosten abgeglichen (ungenutzte Reserve freigegeben), NICHT verloren
-    oder doppelt gebucht -- und (2) muss einen ehrlich lesbaren
+    verlieren/doppelt anrechnen -- und (2) muss einen ehrlich lesbaren
     Zwischenzustand (`state=received`) hinterlassen -- kein verschwundener/
     korrupter Datensatz, kein stilles Verschlucken des Fehlers.
-    Budget-Nachzug 2026-11-30."""
+
+    B1-Nachzug (2026-11-30, NO_GO_SCOPED_BUDGET_PROVENANCE): die hier
+    gemeldete `usage` traegt NUR Tokenzahlen, kein Geldfeld (`usd`/
+    `cost_usd`/`total_cost_usd`/`cost`) -- das ist seit diesem Nachzug der
+    KONSERVATIVE Fall (Eigenschaft 3): `real_turn_usd(usage)` liefert
+    `None`, also bleibt `delta=None`, `record_usd_delta` wird NICHT
+    gerufen. `usd_spent` bleibt deshalb unveraendert bei der in `begin()`
+    gebuchten Reserve (0.01) stehen -- WEDER freigegeben noch nachgebucht,
+    NICHT auf eine Token-Schaetzung abgeglichen (das waere der verbotene
+    synthetische Fallback als Freigabequelle). Der REALE Freigabe-
+    Crashfall (ein Geldfeld, z.B. `cost`) ist NICHT dieser Test, sondern
+    in `test_budget_provenance_release_boundary_20261130.py` ueber den
+    `received`-Recoverypfad (`settle_received`) abgedeckt."""
     with tempfile.TemporaryDirectory() as td:
         run_dir = Path(td) / "run"
         write_test_profile(run_dir, max_turns=5, max_usd=1.0)
@@ -234,14 +243,15 @@ def test_i2_write_failure_between_received_and_accounted_keeps_reservation_commi
 
         # `turns_used` bleibt UNVERAENDERT (kein Doppel-Anrechnen, kein
         # Verlust) -- `begin()` hat bereits committet, `finish_received`
-        # ruehrt `turns_used` nicht mehr an. `usd_spent` wird am idempotenten
-        # Seam (wie `add_seconds`) auf die bekannten Realkosten reconciled --
-        # der ungenutzte Reserveanteil wird freigegeben, NICHT verloren oder
-        # doppelt gebucht.
+        # ruehrt `turns_used` nicht mehr an. B1-Nachzug: Token-only `usage`
+        # (kein Geldfeld) ist der konservative Fall -- `real_turn_usd`
+        # liefert `None`, `delta` bleibt `None`, `record_usd_delta` wird
+        # NICHT gerufen. `usd_spent` bleibt deshalb exakt bei der in
+        # `begin()` gebuchten Reserve stehen (unabhaengiges Literal, NICHT
+        # ueber eine Kostenfunktion berechnet).
         status_after_failure = json.loads((run_dir / "lab.status.json").read_text())
         assert status_after_failure["turns_used"] == 1
-        expected_usd = compute_turn_usd({"prompt_tokens": 1, "completion_tokens": 1})
-        assert abs(status_after_failure["usd_spent"] - expected_usd) < 1e-9
+        assert abs(status_after_failure["usd_spent"] - 0.01) < 1e-9
 
         # Der Datensatz selbst zeigt ehrlich den unterbrochenen Zwischen-
         # zustand -- NICHT `accounted` (der zweite Schreibversuch scheiterte).

@@ -15,6 +15,18 @@ Ledger-Logik (Reconciliation-Matrix).
 Providerfreies Testprofil (`write_test_profile`), synthetische Testtarife
 (Default `_synthetic_prices()`), Loopback-Route. Kein echter Modellcall.
 
+B1-Nachzug (2026-11-30, NO_GO_SCOPED_BUDGET_PROVENANCE): `finish_received`/
+`settle_received` bilden das Delta seither ueber `admission.real_turn_usd`
+(NUR eine erkannte+validierte reale Geldangabe), NICHT mehr ueber
+`admission.compute_turn_usd` (dessen synthetischer Token-Fallback darf keine
+Reserve mehr freigeben/nachbuchen). Zwei der Transport-Positivpfad-Tests
+unten meldeten bisher NUR Tokenzahlen (kein Geldfeld) und erwarteten
+trotzdem eine Nachbuchung auf den synthetischen Tokenschaetzwert -- das war
+exakt der in Doc 02 belegte Dauerfehler (Faktor-12-17-Diskrepanz zwischen
+synthetischer Schaetzung und realer Abrechnung). Beide Tests sind auf das
+korrigierte konservative Soll angleichen: ein reiner Token-Report haelt die
+Vor-Versand-Reservierung unveraendert, reconciled NICHT auf eine Schaetzung.
+
 Pure Python, nur `assert`, echter Exitcode."""
 from __future__ import annotations
 
@@ -135,7 +147,7 @@ def test_gm_missing_output_bound_rejected_under_hard_max_usd_with_small_input():
         assert "Admission-Gate" in outcome.completion.reason, outcome.completion.reason
 
 
-def test_gm_configured_output_limit_positive_path_sends_max_tokens_then_reconciled_overrun_blocks_next_turn():
+def test_gm_output_limit_token_only_overrun_stays_conservative():
     """Pflicht-Positivpfad (01_AUFTRAG_I2.md §4/MAIN-ENTSCHEIDUNG 'GM-
     Positivpfad'): EIN GM-Transport MIT konfigurierter `gm_output_limit_tokens`
     (E1) macht `output_bound_known=True` (E2) -- die Anfrage passiert das
@@ -143,11 +155,17 @@ def test_gm_configured_output_limit_positive_path_sends_max_tokens_then_reconcil
     Persona-Q07-Pfad, UND das konfigurierte Limit erscheint real im HTTP-Body
     als `max_tokens` (E4, Beweis der vollen Kette bis zum echten Adapter).
 
-    Zugleich E5 (Reconciliation): die reale GM-Antwort meldet eine Usage, die
-    WEIT ueber der (limitbasierten) Vor-Versand-Reservierung liegt -- der
-    reale Betrag wird NACH Erhalt korrekt nachgebucht (nicht bei der kleinen
-    Reservierung gedeckelt), wodurch ein ZWEITER GM-Turn unter demselben
-    Budget korrekt blockiert wird (kein zweiter echter Request am Server).
+    B1-Nachzug (2026-11-30, NO_GO_SCOPED_BUDGET_PROVENANCE, vorher E5): die
+    reale GM-Antwort meldet eine Usage WEIT ueber der (limitbasierten)
+    Vor-Versand-Reservierung -- ABER NUR als Tokenzahlen, OHNE Geldfeld
+    (`usd`/`cost_usd`/`total_cost_usd`/`cost`). `admission.real_turn_usd`
+    liefert dafuer `None` (kein Durchfallen auf den synthetischen
+    Tokenschaetzwert 4000/1000*0.015=0.06) -- die Vor-Versand-Reservierung
+    bleibt deshalb UNVERAENDERT stehen, KEINE Nachbuchung auf die
+    Schaetzung. Der ZWEITE GM-Turn wird trotzdem blockiert, aber ueber den
+    STANDARD-Vor-Versand-Admission-Check (kumulierte Reservierung plus
+    naechste konservative Pauschale ueberschreitet `max_usd`), NICHT ueber
+    eine Reconciliation der Token-Schaetzung.
 
     Kalibrierungshinweis (COST-1-Nachzug, ZR-UPDATE-RESUME-REPARATUR
     2026-11-23): `max_usd`/`completion_tokens` wurden angehoben, NACHDEM der
@@ -160,9 +178,11 @@ def test_gm_configured_output_limit_positive_path_sends_max_tokens_then_reconcil
     dieses Tests ("ohne `kb_id`-Argument keine Margin") war bereits vor
     COST-1 falsch kalibriert, nur bisher folgenlos, weil die Margin nie
     gelesen wurde. Die Zahlen unten sind NUR an die jetzt korrekt
-    eingepreiste Margin angepasst -- die drei bewiesenen Eigenschaften
-    (Positivpfad trotz hartem Budget / `max_tokens` real im Body /
-    Reconciliation blockiert den naechsten Turn) bleiben unveraendert."""
+    eingepreiste Margin angepasst -- die beiden Eigenschaften (Positivpfad
+    trotz hartem Budget / `max_tokens` real im Body) bleiben unveraendert;
+    die DRITTE (vormals 'Reconciliation blockiert den naechsten Turn') ist
+    durch B1 bewusst auf 'konservative Reservierung blockiert den
+    naechsten Turn' umgestellt (s.o.)."""
     with tempfile.TemporaryDirectory() as td, FakeHTTPServer([
         (200, {
             "choices": [{"message": {"content": "Die Szene geht weiter, kein Abschlussmarker hier."}}],
@@ -174,8 +194,9 @@ def test_gm_configured_output_limit_positive_path_sends_max_tokens_then_reconcil
         # max_usd gross genug, dass die jetzt korrekt eingepreiste KB-Margin
         # (~0.031 USD, s. Docstring) die erste Runde NICHT schon blockiert --
         # der eigentliche Gegenstand dieses Tests ist die GM-Ausgabegrenze/
-        # Reconciliation, nicht die KB-Margin selbst (eigener Test:
-        # `test_cost1_kb_configured_margin_must_block_send_under_tight_budget_before_real_call`).
+        # die konservative B1-Grenze, nicht die KB-Margin selbst (eigener
+        # Test: `test_cost1_kb_configured_margin_must_block_send_under_tight_
+        # budget_before_real_call`).
         write_test_profile(run_dir, max_turns=10, max_usd=0.04)
         env = {"OPENWEBUI_URL": srv.base_url, "OPENWEBUI_API_KEY": "SYNTHETIC", **_SYNTH_ENV}
         with patch.dict(os.environ, env):
@@ -196,19 +217,24 @@ def test_gm_configured_output_limit_positive_path_sends_max_tokens_then_reconcil
         assert body.get("max_tokens") == 50, f"E4: konfiguriertes Limit muss real im HTTP-Body stehen -- body={body}"
 
         status_after = json.loads((run_dir / "lab.status.json").read_text())
-        # real = 4000/1000*0.015 = 0.06 (E5) -- WEIT ueber der limitbasierten
-        # Vor-Versand-Reservierung (~0.031 USD inkl. KB-Margin). Ohne
-        # Reconciliation bliebe usd_spent bei der kleinen Reservierung
-        # haengen; hier MUSS der reale Betrag sichtbar sein.
-        assert status_after["usd_spent"] >= 0.06 - 1e-6, (
-            f"E5: reale GM-Usage muss nachgebucht werden, nicht bei der kleinen "
-            f"Reservierung gedeckelt bleiben -- status={status_after}"
+        # B1: ein reiner Token-Report (kein Geldfeld) darf `usd_spent` NICHT
+        # ueber die Summe der tatsaechlich gebuchten Vor-Versand-
+        # Reservierungen hinaus veraendern -- das beweist, dass KEINE
+        # Reconciliation stattfand (sonst waere `usd_spent` groesser als
+        # diese Summe, s. `admission.record_usd_delta`s additives Delta).
+        reserved_sum = sum(status_after["reservation_booked_usd"].values())
+        assert abs(status_after["usd_spent"] - reserved_sum) < 1e-9, (
+            f"B1: ein reiner Token-Report darf NICHT reconciled werden -- usd_spent muss "
+            f"exakt bei der Summe der Reservierungen stehen bleiben -- status={status_after}"
         )
-        assert status_after["usd_spent"] > 0.04, "Reconciliation muss das konfigurierte max_usd real ueberschreiten"
+        assert status_after["usd_spent"] < 0.06, (
+            "Der synthetische Tokenschaetzwert (4000/1000*0.015=0.06) darf nie erreicht werden"
+        )
 
-        # Der bereits reconciled hohe Verbrauch muss den NAECHSTEN GM-Turn
-        # unter demselben Budget verhindern -- kein zweiter echter Request.
-        assert len(srv.calls) == 1, "Kein zweiter echter GM-Request nach reconciled Budget-Ueberschreitung"
+        # Der zweite GM-Turn wird dennoch blockiert (konservative Pauschale
+        # fuer den naechsten Turn plus bereits gebuchte Reservierung
+        # ueberschreitet `max_usd`) -- kein zweiter echter Request.
+        assert len(srv.calls) == 1, "Kein zweiter Request nach Admission-Block des naechsten Turns"
         assert not outcome.completion.success
 
 
@@ -259,15 +285,22 @@ def test_cost1_kb_configured_margin_must_block_send_under_tight_budget_before_re
         assert "Admission-Gate" in outcome.completion.reason, outcome.completion.reason
 
 
-def test_gm_no_configured_limit_and_no_hard_budget_reconciles_real_overrun_beyond_flat_pauschale():
+def test_gm_no_configured_limit_and_no_hard_budget_token_only_overrun_stays_at_flat_pauschale():
     """Eigener, NICHT aus Test 06 abgeleiteter Output-seitiger Test (MAIN-
     ENTSCHEIDUNG: 'reale GM-Antwort > 0,015-unterstellte Menge'). Ohne
     konfigurierte Ausgabegrenze UND ohne hartes `max_usd` (Q07 greift hier
     nicht -- das ist bewusst der Fall, in dem der GM-Turn ueberhaupt erst
     versendet wird) reserviert `reservation_for_wire_text` die flache
-    0,015-USD-Pauschale VOR dem Versand. Die reale Antwort meldet eine Usage,
-    deren echter Gegenwert WEIT ueber dieser Pauschale liegt -- `usd_spent`
-    muss NACH Erhalt den realen Betrag zeigen, nicht bei 0,015 verharren."""
+    0,015-USD-Pauschale VOR dem Versand.
+
+    B1-Nachzug (2026-11-30, NO_GO_SCOPED_BUDGET_PROVENANCE): die reale
+    Antwort meldet hier NUR Tokenzahlen (kein Geldfeld) -- deren
+    synthetischer Gegenwert (5000/1000*0.015=0.075) liegt WEIT ueber der
+    Pauschale, darf aber seit B1 NICHT mehr als Nachbuchungsquelle dienen
+    (`admission.real_turn_usd` liefert `None` fuer einen reinen Token-
+    Report). `usd_spent` bleibt deshalb exakt bei der VOR dem Versand
+    committeten flachen Pauschale stehen -- ein unklarer (nur
+    tokenbasierter) Abschluss gibt NICHTS frei und bucht NICHTS nach."""
     with tempfile.TemporaryDirectory() as td, FakeHTTPServer([
         (200, {
             "choices": [{"message": {"content": "Eine sehr ausfuehrliche SL-Antwort."}}],
@@ -286,11 +319,16 @@ def test_gm_no_configured_limit_and_no_hard_budget_reconciles_real_overrun_beyon
 
         assert len(srv.calls) == 1
         status_after = json.loads((run_dir / "lab.status.json").read_text())
-        # real = 5000/1000*0.015 = 0.075 -- die flache Pauschale allein waere
-        # nur ~0.015 USD gewesen (plus winziger Inputanteil).
-        assert status_after["usd_spent"] >= 0.075 - 1e-6, (
-            f"reale GM-Antwort > 0,015-unterstellte Menge muss reconciled werden, nicht bei der "
-            f"Pauschale verharren -- status={status_after}"
+        # B1: `usd_spent` muss exakt der Summe der gebuchten Vor-Versand-
+        # Reservierungen entsprechen -- kein Delta wurde angewandt (sonst
+        # waere `usd_spent` groesser als diese Summe).
+        reserved_sum = sum(status_after["reservation_booked_usd"].values())
+        assert abs(status_after["usd_spent"] - reserved_sum) < 1e-9, (
+            f"B1: ein reiner Token-Report darf NICHT reconciled werden -- usd_spent muss "
+            f"exakt bei der Summe der Reservierungen stehen bleiben -- status={status_after}"
+        )
+        assert status_after["usd_spent"] < 0.075, (
+            "Der synthetische Tokenschaetzwert (5000/1000*0.015=0.075) darf nie erreicht werden"
         )
 
 

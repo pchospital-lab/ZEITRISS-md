@@ -50,9 +50,19 @@ from .admission import (
     booked_reservation_amount,
     compute_turn_usd,
     is_reservation_booked,
+    real_turn_usd,
     record_turn_usage,
     record_usd_delta,
 )
+
+# `compute_turn_usd` ist hier NICHT mehr der Delta-Pfad von `finish_received`/
+# `settle_received` (s. deren Docstrings, B1-Nachzug 2026-11-30) -- der
+# Re-Export bleibt NUR erhalten, weil externe Legacy-Testfixtures
+# (`tests/mmo_sim/test_a1rest_pending_settlement_real_subprocess.py`,
+# `tests/mmo_sim/test_altformat_recovery_a1_a2_real_subprocess.py`) einen
+# bewussten Nachbau des ALTEN Vorversions-`finish_received()` ueber
+# `request_ledger.compute_turn_usd` ansprechen -- dieser Nachbau ist
+# AUSSERHALB des B1-Scopes (reproduziert absichtlich historisches Verhalten).
 
 
 def _requests_dir(run_dir: str | Path) -> Path:
@@ -794,12 +804,15 @@ def finish_received(
     nicht der empfangene Text selbst.
 
     E5 (Auflage 5, MAIN-ENTSCHEIDUNG I2-Nachzug GM-Weg, PLAN-CRITIC Fallstrick
-    1/2): der real via `compute_turn_usd(usage)` ermittelte Betrag wird mit
-    der VOR dem Versand committeten `reserved_usd` verglichen. `usage=None`
-    (Case 05, verlorene Antwort) UND ein technisch vorhandenes, aber nicht
-    auswertbares `usage={}` liefern BEIDE `None` aus `compute_turn_usd` --
-    identisch behandelt als 'kein Delta, Reservierung bleibt konservativ
-    stehen' (unklarer Abschluss, Case 05 bleibt unangetastet).
+    1/2): der real via `real_turn_usd(usage)` ermittelte Betrag (B1-Nachzug
+    2026-11-30: NUR eine erkannte+validierte reale Geldangabe, NIE der
+    synthetische Token-Fallback aus `compute_turn_usd`) wird mit der VOR dem
+    Versand committeten `reserved_usd` verglichen. `usage=None` (Case 05,
+    verlorene Antwort), ein technisch vorhandenes, aber nicht auswertbares
+    `usage={}` UND ein reiner Token-only-Report liefern ALLE `None` aus
+    `real_turn_usd` -- identisch behandelt als 'kein Delta, Reservierung
+    bleibt konservativ stehen' (unklarer Abschluss, Case 05 bleibt
+    unangetastet).
 
     BUDGET-NACHZUG (2026-11-30, Eigenschaft 2 "nur unverbuchte moegliche
     Belastung bleibt reserviert"): ist `real_usd` dagegen ZUVERLAESSIG bekannt
@@ -884,10 +897,15 @@ def finish_received(
     # fuer eine Rolle ohne API-Kosten, H-E).
     dollar_billed = data.get("dollar_billed", True)
     reserved_usd = data.get("reserved_usd")
-    real_usd = compute_turn_usd(usage) if dollar_billed else None
+    real_usd = real_turn_usd(usage) if dollar_billed else None
     delta = None
     # BUDGET-NACHZUG (2026-11-30): vorzeichenbehaftet fuer JEDES bekannte
     # real_usd (vorher nur real_usd > reserved_usd) -- s. Docstring oben.
+    # B1-Nachzug (2026-11-30, NO_GO_SCOPED_BUDGET_PROVENANCE): `real_turn_usd`
+    # statt `compute_turn_usd` -- liefert NUR eine erkannte+validierte reale
+    # Geldangabe oder `None`, NIE den synthetischen Token-Fallback. Ein
+    # Token-only-Abschluss ist damit ein unklarer Abschluss (kein Delta),
+    # keine Freigabe auf eine Schaetzung.
     if real_usd is not None and reserved_usd is not None:
         delta = real_usd - reserved_usd
     data["state"] = "received"
@@ -986,10 +1004,12 @@ def settle_received(run_dir: str | Path, record: dict) -> dict:
     # G2b (Bau-GO 2026-09-27): dieselbe Nicht-Dollarrolle-Ausnahme wie
     # `finish_received()` -- s. dortigen Kommentar.
     dollar_billed = record.get("dollar_billed", True)
-    real_usd = compute_turn_usd(usage) if dollar_billed else None
+    real_usd = real_turn_usd(usage) if dollar_billed else None
     delta = None
     # BUDGET-NACHZUG (2026-11-30): dieselbe vorzeichenbehaftete Regel wie
     # `finish_received` (s. dessen Docstring) -- identischer Pfad.
+    # B1-Nachzug (2026-11-30): `real_turn_usd` statt `compute_turn_usd` --
+    # s. Kommentar in `finish_received`, identischer Pfad.
     if real_usd is not None and reserved_usd is not None:
         delta = real_usd - reserved_usd
     add_seconds(run_dir, request_id, seconds)

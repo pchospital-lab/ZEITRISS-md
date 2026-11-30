@@ -101,6 +101,39 @@ def compute_turn_usd(usage: dict | None) -> float | None:
     return (float(ptok or 0) / 1000.0) * price_in + (float(ctok or 0) / 1000.0) * price_out
 
 
+def real_turn_usd(usage: dict | None) -> float | None:
+    """BUDGET-NACHZUG (2026-11-30, B1, NO_GO_SCOPED_BUDGET_PROVENANCE-Nachzug):
+    reiner Realkosten-Ausschnitt aus `compute_turn_usd` (s. dessen Docstring)
+    -- OHNE den synthetischen Token-Fallback (dortige L96-101). Das vorzeichen-
+    behaftete Freigabe-/Nachbuchungsdelta in `request_ledger.finish_received`/
+    `settle_received` darf NUR auf einem tatsaechlich vom Provider gemeldeten
+    USD-Betrag beruhen, NIE auf einer Tarif-Schaetzung aus Tokenzahlen -- eine
+    Schaetzung ist keine reale Abrechnung und darf keine Reserve freigeben
+    oder nachbuchen.
+
+    Identische Schluessel-/Validierungslogik wie `compute_turn_usd` (erkannter
+    Schluessel aus `usd`/`cost_usd`/`total_cost_usd`/`cost`, `_is_finite_
+    number(val) and val >= 0`, explizites `0.0` gueltig als bekannte
+    Nullkostenangabe). Ein ERKANNTER, aber UNGUELTIGER Wert (bool/NaN/
+    Infinity/negativ) liefert `None` (fail-closed) -- kein Durchfallen auf
+    einen spaeteren Schluessel. Ist KEINER der vier Schluessel vorhanden
+    (Token-only-Usage, leeres/fehlendes `usage`), liefert dies ebenfalls
+    `None` -- anders als `compute_turn_usd` wird hier NIE auf den Token-
+    Tarif zurueckgefallen. Der Aufrufer behandelt `None` als unklaren
+    Abschluss: die in `begin()` gebuchte Reserve bleibt unveraendert
+    stehen, kein Delta, keine Buchung."""
+    if not usage:
+        return None
+    for key in ("usd", "cost_usd", "total_cost_usd", "cost"):
+        if key not in usage:
+            continue
+        val = usage.get(key)
+        if _is_finite_number(val) and val >= 0:
+            return float(val)
+        return None
+    return None
+
+
 def _is_finite_number(value: object) -> bool:
     """Q04 (PLAN-CRITIC/MAIN-ENTSCHEIDUNG, Test 04): strukturelle Freigabe-/
     Limitwerte muessen ECHTE endliche Zahlen sein -- `NaN`/`Infinity` (von
