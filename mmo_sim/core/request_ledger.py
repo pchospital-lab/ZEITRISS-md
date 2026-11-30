@@ -795,13 +795,24 @@ def finish_received(
 
     E5 (Auflage 5, MAIN-ENTSCHEIDUNG I2-Nachzug GM-Weg, PLAN-CRITIC Fallstrick
     1/2): der real via `compute_turn_usd(usage)` ermittelte Betrag wird mit
-    der VOR dem Versand committeten `reserved_usd` verglichen -- NUR wenn
-    real > reserviert, wird die Differenz zusaetzlich auf `usd_spent`
-    nachgebucht (`admission.record_usd_delta`). `usage=None` (Case 05,
-    verlorene Antwort) UND ein technisch vorhandenes, aber nicht auswertbares
-    `usage={}` liefern BEIDE `None` aus `compute_turn_usd` -- identisch
-    behandelt als 'keine Reduktion, Reservierung bleibt Endstand' (KEIN
-    Refund bei real<=reserved, Case 05 bleibt unangetastet).
+    der VOR dem Versand committeten `reserved_usd` verglichen. `usage=None`
+    (Case 05, verlorene Antwort) UND ein technisch vorhandenes, aber nicht
+    auswertbares `usage={}` liefern BEIDE `None` aus `compute_turn_usd` --
+    identisch behandelt als 'kein Delta, Reservierung bleibt konservativ
+    stehen' (unklarer Abschluss, Case 05 bleibt unangetastet).
+
+    BUDGET-NACHZUG (2026-11-30, Eigenschaft 2 "nur unverbuchte moegliche
+    Belastung bleibt reserviert"): ist `real_usd` dagegen ZUVERLAESSIG bekannt
+    (nicht `None`), wird die Differenz `real_usd - reserved_usd` IMMER auf
+    `usd_spent` nachgetragen (`admission.record_usd_delta`) -- vorzeichenbe-
+    haftet: `real > reserviert` bucht zusaetzlich nach (wie bisher),
+    `real < reserviert` GIBT den unverbrauchten Reserveanteil DIESER Anfrage
+    frei (vorher: gar keine Buchung, die volle Worst-Case-Reserve blieb
+    dauerhaft auf `usd_spent` stehen und blockierte `max_usd` mit nie
+    verbrauchtem Geld). `real == reserviert` bleibt ein No-op (`record_usd_
+    delta`s `not delta`-Fruehausstieg). KEIN Refund mehr NUR bei `real_usd is
+    None` (unklarer/verlorener Abschluss, Eigenschaft 3) -- das bleibt
+    unveraendert konservativ reserviert.
 
     B1-Fix (MAIN-KORREKTUR I2-Nacharbeit 2026-09-24, REVIEW-I2.md §3): `delta`
     wird bei JEDEM Aufruf (auch einem Retry aus einem frischen Prozess fuer
@@ -875,7 +886,9 @@ def finish_received(
     reserved_usd = data.get("reserved_usd")
     real_usd = compute_turn_usd(usage) if dollar_billed else None
     delta = None
-    if real_usd is not None and reserved_usd is not None and real_usd > reserved_usd:
+    # BUDGET-NACHZUG (2026-11-30): vorzeichenbehaftet fuer JEDES bekannte
+    # real_usd (vorher nur real_usd > reserved_usd) -- s. Docstring oben.
+    if real_usd is not None and reserved_usd is not None:
         delta = real_usd - reserved_usd
     data["state"] = "received"
     data["usage"] = usage
@@ -975,7 +988,9 @@ def settle_received(run_dir: str | Path, record: dict) -> dict:
     dollar_billed = record.get("dollar_billed", True)
     real_usd = compute_turn_usd(usage) if dollar_billed else None
     delta = None
-    if real_usd is not None and reserved_usd is not None and real_usd > reserved_usd:
+    # BUDGET-NACHZUG (2026-11-30): dieselbe vorzeichenbehaftete Regel wie
+    # `finish_received` (s. dessen Docstring) -- identischer Pfad.
+    if real_usd is not None and reserved_usd is not None:
         delta = real_usd - reserved_usd
     add_seconds(run_dir, request_id, seconds)
     if delta is not None:

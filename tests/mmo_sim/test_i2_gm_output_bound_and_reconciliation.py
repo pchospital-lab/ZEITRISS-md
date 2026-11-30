@@ -340,15 +340,21 @@ def test_reconciliation_usage_present_but_no_recognized_cost_fields_no_reduction
         assert abs(status["usd_spent"] - 0.01) < 1e-9, status
 
 
-def test_reconciliation_real_less_than_reserved_is_not_refunded():
-    """real < reserved: KEIN Refund -- die Vor-Versand-Reservierung ist ein
-    konservativer Deckel nach oben, keine exakte Nachher-Abrechnung."""
+def test_reconciliation_real_less_than_reserved_releases_unused_reserve():
+    """BUDGET-NACHZUG (2026-11-30, Eigenschaft 2): real < reserved UND real
+    zuverlaessig bekannt -- der unverbrauchte Reserveanteil wird freigegeben,
+    `usd_spent` landet auf dem tatsaechlichen Realbetrag (0.02 reserviert,
+    0.005 real -> 0.015 Freigabe -> usd_spent=0.005), NICHT dauerhaft auf der
+    Worst-Case-Reserve. Vorher (bis 2026-11-29) blieb dieser Fall bei 0.02
+    stehen -- exakt der in Doc 02 beschriebene Dauerfehler (stehengebliebene
+    Hoechstschaetzung blockiert `max_usd`, obwohl das Geld nie ausgegeben
+    wurde)."""
     with tempfile.TemporaryDirectory() as td:
         run_dir = Path(td) / "run"
         request_id = _begin_with_reserved(run_dir, reserved_usd=0.02)
         request_ledger.finish_received(run_dir, request_id, usage={"usd": 0.005})
         status = json.loads((run_dir / "lab.status.json").read_text())
-        assert abs(status["usd_spent"] - 0.02) < 1e-9, status
+        assert abs(status["usd_spent"] - 0.005) < 1e-9, status
 
 
 def test_reconciliation_real_equal_reserved_is_noop():
