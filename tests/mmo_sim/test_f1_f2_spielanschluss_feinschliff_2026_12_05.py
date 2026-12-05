@@ -48,6 +48,7 @@ import mmo_sim.core.store as store  # noqa: E402
 from mmo_sim.core import admission as core_admission  # noqa: E402
 from mmo_sim.core import table_admission  # noqa: E402
 from mmo_sim.core.runtime import SectionOutcome  # noqa: E402
+from mmo_sim.domain.zeitriss import catalog  # noqa: E402
 from mmo_sim.domain.zeitriss.policy import ZeitrissTableSizePolicy  # noqa: E402
 from mmo_sim.ui.tui import TuiSession  # noqa: E402
 
@@ -84,10 +85,21 @@ def _fake_open_pause_outcome() -> SectionOutcome:
 
 
 def test_f1_genuine_pause_shows_concrete_next_step_for_solo_table():
+    """F1-Nachzug (#3326) "own": der Betreiber ist GENAU an die Figur/den
+    Tisch gebunden, der hier pausiert (`catalog.last_selected` == die hier
+    gespielte Figur, UND ihre Lock-Bindung (`locked_table_id`) zeigt auf
+    GENAU diesen `table.table_id`) -- die persoenliche Zeile muss weiterhin
+    erscheinen, kein Scope-Creep durch das neue Gate."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         env = make_env(root)
         lobby, table = _build_solo_table(env, "t-f1-open")
+        # F1-Nachzug (#3326): dieselbe Figur, die `_build_solo_table` bereits
+        # an `table.table_id` gelockt hat, als `last_selected`/aktive Figur
+        # DIESES Betreibers im Katalog hinterlegen -- derselbe Katalogweg wie
+        # ein echter Abschnittsbeginn (`catalog.bind_for_section`), kein neuer
+        # Speicherort.
+        catalog.bind_for_section(root / "catalog", _PARTICIPANT_ID, _CHAR_ID, has_open_section=True)
 
         printed: list[str] = []
         session = TuiSession(
@@ -126,6 +138,151 @@ def test_f1_genuine_pause_shows_concrete_next_step_for_solo_table():
         assert "Naechster Schritt" in out and "'Fortsetzen'" in out, (
             "die neue F1-Zusatzzeile mit dem konkreten naechsten Schritt (Hauptmenue -> "
             "'Fortsetzen') fehlt.", out,
+        )
+
+
+def test_f1_figurfrei_participant_does_not_see_personal_continuation_hint():
+    """F1-Nachzug (#3326) "figurfrei": der Betreiber hat KEINE eigene Figur
+    im Katalog hinterlegt (`catalog.last_selected` bleibt `None` -> `_build_
+    resume_card(...).chrononaut_id is None`) -- die persoenliche Hauptmenue-
+    'Fortsetzen'-Zeile WAERE fuer ihn FALSCH (er hat keinen eigenen Stand,
+    an den 'Fortsetzen' ihn bringen koennte) und muss NICHT erscheinen; die
+    generische, bereits bestehende Statuszeile bleibt unberuehrt."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env = make_env(root)
+        lobby, table = _build_solo_table(env, "t-f1-figurfrei")
+        # Bewusst KEIN `catalog.bind_for_section(...)` -- dieser Betreiber
+        # (Zuschauer-/Terminal-Identitaet) hat keine eigene Figur gewaehlt.
+
+        printed: list[str] = []
+        session = TuiSession(
+            onboarding_dir=root / "onboarding", catalog_dir=root / "catalog",
+            participant_id=_PARTICIPANT_ID, print_fn=printed.append,
+            run_dir=env.run_dir, states_dir=env.states_dir, host_capable=True,
+            gm_transport_factory=lambda: object(),
+        )
+
+        original = app_service_module.run_play_session
+        app_service_module.run_play_session = lambda *a, **kw: _fake_open_pause_outcome()
+        try:
+            session._run_table_round(
+                table, lobby, None, leader_id=_PARTICIPANT_ID, leader_persona_id=None,
+                leader_driver=None, active_save=full_v7_save(_CHAR_ID, name=_PARTICIPANT_ID),
+                guest_specs=[], guided=False, current_focus_pid=None,
+                operator_mode=False, operator_table_key=None,
+            )
+        finally:
+            app_service_module.run_play_session = original
+
+        out = "\n".join(printed)
+        assert "kann fortgesetzt werden" in out, (
+            "die bestehende, unveraenderte Statuszeile fehlt -- F1 darf sie nicht ersetzen.", out,
+        )
+        assert "Naechster Schritt" not in out, (
+            "ein figurfreier Betreiber ohne eigene Katalogfigur darf die persoenliche "
+            "Hauptmenue-'Fortsetzen'-Wegweisung NICHT bekommen (kein eigener Stand).", out,
+        )
+
+
+def test_f1_other_active_stand_does_not_see_personal_continuation_hint():
+    """F1-Nachzug (#3326) "fremder/anderer Stand": der Betreiber HAT eine
+    eigene aktive Figur (`chrononaut_id` gesetzt), aber ihre reale Lock-
+    Bindung (`locked_table_id`) zeigt auf einen ANDEREN Tisch als den hier
+    pausierten -- das Hauptmenue-'Fortsetzen' wuerde ihn dorthin, NICHT an
+    diesen Tisch, bringen. Die persoenliche Zeile darf hier NICHT
+    erscheinen."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env = make_env(root)
+        lobby, table = _build_solo_table(env, "t-f1-fremder-stand")
+        other_char_id = "chrono-other-stand"
+        # Eigene, ANDERE Figur als die hier am pausierten Tisch gebundene --
+        # real an einen zweiten, unabhaengigen Tisch gelockt (derselbe
+        # Lock-Mechanismus wie `create_table_from_offer_log`, hier direkt
+        # ueber die bestehende `Lobby.lock_chrononaut`-API).
+        lobby.lock_chrononaut(other_char_id, "t-f1-andere-bindung")
+        catalog.bind_for_section(root / "catalog", _PARTICIPANT_ID, other_char_id, has_open_section=True)
+
+        printed: list[str] = []
+        session = TuiSession(
+            onboarding_dir=root / "onboarding", catalog_dir=root / "catalog",
+            participant_id=_PARTICIPANT_ID, print_fn=printed.append,
+            run_dir=env.run_dir, states_dir=env.states_dir, host_capable=True,
+            gm_transport_factory=lambda: object(),
+        )
+
+        original = app_service_module.run_play_session
+        app_service_module.run_play_session = lambda *a, **kw: _fake_open_pause_outcome()
+        try:
+            session._run_table_round(
+                table, lobby, None, leader_id=_PARTICIPANT_ID, leader_persona_id=None,
+                leader_driver=None, active_save=full_v7_save(_CHAR_ID, name=_PARTICIPANT_ID),
+                guest_specs=[], guided=False, current_focus_pid=None,
+                operator_mode=False, operator_table_key=None,
+            )
+        finally:
+            app_service_module.run_play_session = original
+
+        out = "\n".join(printed)
+        assert "kann fortgesetzt werden" in out, (
+            "die bestehende, unveraenderte Statuszeile fehlt -- F1 darf sie nicht ersetzen.", out,
+        )
+        assert "Naechster Schritt" not in out, (
+            "ein Betreiber, dessen eigene gelockte Figur an einen ANDEREN Tisch gebunden "
+            "ist, darf die persoenliche Hauptmenue-'Fortsetzen'-Wegweisung fuer DIESEN "
+            "Tisch NICHT bekommen (Fortsetzen wuerde ihn sonst falsch dorthin fuehren).", out,
+        )
+
+
+def test_f1_released_binding_after_completion_does_not_claim_open_stand():
+    """F1-Nachzug (#3326) "abgeschlossen + freigegebene Bindung": die
+    eigene Figur dieses Betreibers WAR an diesen Tisch gebunden, ihre Lock-
+    Bindung wurde aber bereits freigegeben (`Lobby.release_chrononaut`,
+    z.B. nach einem bereits durabel abgeschlossenen Abschnitt in einer
+    anderen Sitzung) -- `_build_resume_card(...).open_section_id` ist jetzt
+    `None`. Fuer DIESEN (synthetisch dennoch genuin pausierenden) Aufruf
+    darf KEIN offener Abschnitt behauptet werden: keine persoenliche
+    Fortsetzen-Zeile."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env = make_env(root)
+        lobby, table = _build_solo_table(env, "t-f1-freigegeben")
+        catalog.bind_for_section(root / "catalog", _PARTICIPANT_ID, _CHAR_ID, has_open_section=False)
+        # Bindung bereits freigegeben (reiner Lesezugriff `locked_table_id`
+        # liefert danach `None`) -- dieselbe API wie ein echter Abschluss.
+        lobby.release_chrononaut(_CHAR_ID, table.table_id)
+        assert store.locked_table_id(env.run_dir, _CHAR_ID) is None, (
+            "Vorbedingung verletzt: die Bindung haette bereits freigegeben sein muessen."
+        )
+
+        printed: list[str] = []
+        session = TuiSession(
+            onboarding_dir=root / "onboarding", catalog_dir=root / "catalog",
+            participant_id=_PARTICIPANT_ID, print_fn=printed.append,
+            run_dir=env.run_dir, states_dir=env.states_dir, host_capable=True,
+            gm_transport_factory=lambda: object(),
+        )
+
+        original = app_service_module.run_play_session
+        app_service_module.run_play_session = lambda *a, **kw: _fake_open_pause_outcome()
+        try:
+            session._run_table_round(
+                table, lobby, None, leader_id=_PARTICIPANT_ID, leader_persona_id=None,
+                leader_driver=None, active_save=full_v7_save(_CHAR_ID, name=_PARTICIPANT_ID),
+                guest_specs=[], guided=False, current_focus_pid=None,
+                operator_mode=False, operator_table_key=None,
+            )
+        finally:
+            app_service_module.run_play_session = original
+
+        out = "\n".join(printed)
+        assert "kann fortgesetzt werden" in out, (
+            "die bestehende, unveraenderte Statuszeile fehlt -- F1 darf sie nicht ersetzen.", out,
+        )
+        assert "Naechster Schritt" not in out, (
+            "eine bereits freigegebene Bindung (kein offener Abschnitt mehr) darf nicht als "
+            "'offener Stand, per Fortsetzen erreichbar' behauptet werden.", out,
         )
 
 
@@ -193,9 +350,16 @@ def test_f2_solo_fortsetzen_label_distinguishes_from_laden_kontext():
         session._print_section_completion_card(session, _PARTICIPANT_ID, saved_now=False)
         out = "\n".join(printed)
         assert "Solo-Fortsetzen" in out, out
-        assert "Rueckkehr zu deinem offenen Stand" in out and "kein erneutes Laden" in out, (
+        # N2-Nachzug (#3326): die Karte erscheint NACH erfolgreichem
+        # Abschnittsabschluss -- "offenen Stand" war hier falsch (es gibt
+        # dann keinen offenen, sondern den eigenen aktuellen Stand).
+        assert "mit deinem aktuellen eigenen Stand weiterspielen" in out, (
             "die F2-Textergaenzung, die 'Solo-Fortsetzen' sichtbar gegen '[7] Laden/Kontext "
-            "aufbauen' abgrenzt, fehlt.", out,
+            "aufbauen' abgrenzt, fehlt (neuer Wortlaut nach N2).", out,
+        )
+        assert "offenen Stand" not in out, (
+            "das N2-Label darf nach dem Nachzug keinen 'offenen Stand' mehr behaupten -- die "
+            "Karte erscheint NACH erfolgreichem Abschluss.", out,
         )
 
 
