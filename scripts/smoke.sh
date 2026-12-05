@@ -107,6 +107,11 @@ python3 tests/mmo_sim/test_f1_n1_terminal_m_completion_2026_11_09.py
 # nach dem Neustart, hier additiv direkt gestartet.
 python3 tests/mmo_sim/test_zr_updater_launcher_process_boundary_2026_11_18.py
 
+# ZR-SPIEL-FINISH-P2 Block B Display-Vorpruefung (R-B3, Headless-Fix
+# 20261205): standalone Assert-Skript (python3 -m unittest -q findet die
+# Modulfunktionen NICHT, s. Docstring), hier additiv direkt gestartet.
+python3 tests/mmo_sim/test_zr_spiel_p2_bogen_view_2026_11_12.py
+
 # Gear shop tiers deterministic
 mkdir -p out
 node tools/test_shop.js | tee out/shop.log

@@ -35,6 +35,7 @@ den aktuellen Prompt zu verlassen.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -221,14 +222,18 @@ def render_character_sheet(save: dict, *, persona_key: str) -> list[str]:
     return [rendering.strip_dangerous_control_chars(line) for line in lines]
 
 
-#: (Programm, Praefix-Argv-Funktion(title)) -- probiert in dieser
-#: Reihenfolge, der erste tatsaechlich vorhandene Emulator gewinnt. Kein
+#: (Programm, Praefix-Argv-Funktion(title), needs(has_x11, has_wayland)) --
+#: probiert in dieser Reihenfolge, der erste tatsaechlich vorhandene UND
+#: beim aktuellen Display-Backend adressierbare Emulator gewinnt. Kein
 #: Shell-String, reines argv. `title` kommt pro Aufruf aus `_window_title`
 #: (R-B1-Sichtbefund: ein fester Titel zeigt die Figur/den Snapshot-Hinweis
 #: nicht, wenn der Fensterinhalt aus dem sichtbaren Bereich scrollt).
+#: `needs` (Display-Vorprüfung, R-B3): `xterm` haengt an echtem X11/XWayland
+#: (DISPLAY) und wird unter reinem Wayland NICHT gewaehlt, selbst wenn es
+#: installiert ist; `gnome-terminal` laeuft unter X11 ODER Wayland.
 _TERMINAL_CANDIDATES = (
-    ("xterm", lambda title: ["-T", title, "-e"]),
-    ("gnome-terminal", lambda title: [f"--title={title}", "--"]),
+    ("xterm", lambda title: ["-T", title, "-e"], lambda x11, wl: x11),
+    ("gnome-terminal", lambda title: [f"--title={title}", "--"], lambda x11, wl: x11 or wl),
 )
 
 #: Begrenzter Startcheck (R-B2): wie lange auf ein unmittelbar scheiterndes
@@ -269,7 +274,29 @@ def try_open_in_external_terminal(
     danach noch, gilt der Start als erfolgreich. Liefert `False`, wenn kein
     bekannter Emulator installiert ist, der Start selbst fehlschlaegt
     (`OSError`) ODER der Kindprozess innerhalb der Schonfrist schon wieder
-    beendet war -- der Aufrufer zeigt denselben Inhalt dann inline."""
+    beendet war -- der Aufrufer zeigt denselben Inhalt dann inline.
+
+    R-B3-Fix: ganz ohne `DISPLAY`/`WAYLAND_DISPLAY` (headless, z.B. der
+    TUI-Kontrollleser auf einem reinen SSH-/CI-Host) ist JEDER Fensterstart
+    von vornherein aussichtslos -- vorher wurde trotzdem erst eine
+    Tempdatei angelegt und `xterm` versucht, bevor R-B2 den sofortigen
+    Exit auffing. Jetzt wird das Display-Backend VOR der Tempdatei
+    geprueft, und nur ein Kandidat, der sowohl installiert ist ALS AUCH
+    laut seinem `needs`-Praedikat zu diesem Backend passt, wird ueberhaupt
+    versucht."""
+    has_x11 = bool((os.environ.get("DISPLAY") or "").strip())
+    has_wayland = bool((os.environ.get("WAYLAND_DISPLAY") or "").strip())
+    if not has_x11 and not has_wayland:
+        return False  # kein Display-Backend -- gar kein Fensterstartversuch, keine Tempdatei.
+
+    usable_candidates = [
+        (exe, prefix_fn)
+        for exe, prefix_fn, needs in _TERMINAL_CANDIDATES
+        if needs(has_x11, has_wayland) and shutil.which(exe) is not None
+    ]
+    if not usable_candidates:
+        return False  # kein beim aktuellen Backend adressierbarer Emulator installiert.
+
     tmp = tempfile.NamedTemporaryFile(
         mode="w", suffix=".txt", prefix="zr-bogen-", delete=False, encoding="utf-8",
     )
@@ -280,9 +307,7 @@ def try_open_in_external_terminal(
 
     title = _window_title(lines)
     renderer_argv = [sys.executable, "-m", "mmo_sim.ui.sheet_view", "--show", tmp.name]
-    for exe, prefix_fn in _TERMINAL_CANDIDATES:
-        if shutil.which(exe) is None:
-            continue
+    for exe, prefix_fn in usable_candidates:
         argv = [exe, *prefix_fn(title), *renderer_argv]
         try:
             proc = popen_fn(argv)
