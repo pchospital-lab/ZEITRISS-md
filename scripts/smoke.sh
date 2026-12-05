@@ -112,6 +112,13 @@ python3 tests/mmo_sim/test_zr_updater_launcher_process_boundary_2026_11_18.py
 # Modulfunktionen NICHT, s. Docstring), hier additiv direkt gestartet.
 python3 tests/mmo_sim/test_zr_spiel_p2_bogen_view_2026_11_12.py
 
+# ZR-SPIELANSCHLUSS-FEINSCHLIFF-20261205 F1+F2 (Linus): standalone
+# Assert-Skript (python3 -m unittest -q findet die Modulfunktionen NICHT,
+# s. Docstring) -- konkreter naechster Schritt im genuinen Pausenfall
+# (F1) + unterscheidbare Solo-Fortsetzen/Laden-Kontext-Labels (F2), hier
+# additiv direkt gestartet.
+python3 tests/mmo_sim/test_f1_f2_spielanschluss_feinschliff_2026_12_05.py
+
 # Gear shop tiers deterministic
 mkdir -p out
 node tools/test_shop.js | tee out/shop.log

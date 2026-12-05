@@ -967,7 +967,11 @@ class TestBf5CharaktereMenuLoadCheckpointEntry(unittest.TestCase):
             session._cmd_menu_charaktere()
 
             out = "\n".join(printed)
-            self.assertIn("[7] Laden/Kontext aufbauen (Halt vor erstem Zug)", out, out)
+            # F2 (ZR-SPIELANSCHLUSS-FEINSCHLIFF-20261205, Linus): das Label
+            # traegt jetzt zusaetzlich eine Abgrenzung gegen 'Solo-Fortsetzen'
+            # und die Chat-Entsprechung '!laden' -- die Kernaussage ('Halt
+            # vor erstem Zug') bleibt wortgleich enthalten.
+            self.assertIn("[7] Laden/Kontext aufbauen (gespeicherten Stand laden, Halt vor erstem Zug", out, out)
             self.assertIn("[1] Auswaehlen/neu erstellen", out, out)
             self.assertIn("[2] Importieren", out, out)
             self.assertIn("[3] Exportieren/ansehen", out, out)
