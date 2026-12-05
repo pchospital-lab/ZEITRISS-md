@@ -47,6 +47,7 @@ Pure Python, nur `assert`, echter Exitcode, kein Docker/Netzwerk.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -228,7 +229,12 @@ def test_window_title_contains_header_and_static_hint_not_just_fixed_label():
         calls.append(argv)
         return _running_proc_mock()
 
-    with mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+    # Display-Vorpruefung (R-B3) deterministisch auf X11 gesetzt --
+    # ansonsten wuerde die neue Vorpruefung VOR shutil.which/Popen
+    # kurzschliessen und der hier geprufte argv-/Titel-Pfad bliebe
+    # unerreicht (headless CI haette kein DISPLAY).
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
         ok = sheet_view.try_open_in_external_terminal(lines, popen_fn=_fake_popen)
     assert ok is True
     argv = calls[0]
@@ -425,7 +431,11 @@ def test_window_open_uses_plain_argv_no_shell_and_writes_private_tempfile():
     # auf CI rot). Mit gestubbtem which WIRD ein Emulator gefunden -> der
     # beabsichtigte Pfad wird umgebungsunabhaengig geprueft. Reiner Test-
     # Double, keine Produktcode-Aenderung.
-    with mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+    # Display-Vorpruefung (R-B3) deterministisch auf X11 gesetzt -- ohne
+    # DISPLAY wuerde die Vorpruefung schon vor shutil.which/Popen False
+    # liefern und der hier geprufte Pfad bliebe unerreicht.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
         ok = sheet_view.try_open_in_external_terminal(lines, popen_fn=_fake_popen)
     assert ok is True
     assert len(calls) == 1
@@ -453,7 +463,10 @@ def test_window_open_oserror_branch_with_deterministically_stubbed_emulator():
     def _always_fails(argv):
         raise OSError("kein Emulator erreichbar (simuliert)")
 
-    with mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+    # Display-Vorpruefung (R-B3) deterministisch auf X11 gesetzt -- sonst
+    # wuerde die Vorpruefung den OSError-Zweig nie erreichen.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
         ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_always_fails)
     assert ok is False, "ein fehlgeschlagener Fensterstart muss False liefern, damit der Aufrufer inline zeigt"
 
@@ -465,7 +478,10 @@ def test_window_open_no_emulator_present_returns_false_without_calling_popen():
         calls.append(argv)
         return _running_proc_mock()
 
-    with mock.patch.object(sheet_view.shutil, "which", return_value=None):
+    # DISPLAY bewusst gesetzt -- die Abweisung muss hier wegen des FEHLENDEN
+    # Emulators (which=None) erfolgen, nicht wegen der Display-Vorpruefung.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value=None):
         ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_popen_should_not_be_called)
     assert ok is False
     assert calls == [], "ohne bekannten Emulator darf gar kein Prozessstart versucht werden"
@@ -481,7 +497,10 @@ def test_window_open_early_process_exit_after_successful_popen_falls_back_inline
     def _popen_exits_immediately(argv):
         return _early_exit_proc_mock(returncode=1)
 
-    with mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+    # Display-Vorpruefung (R-B3) deterministisch auf X11 gesetzt -- sonst
+    # wuerde Popen nie erreicht, der R-B2-Zweig bliebe ungeprueft.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
         ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_popen_exits_immediately)
     assert ok is False, "ein unmittelbar wieder beendeter Kindprozess darf NICHT als offenes Fenster gelten"
 
@@ -494,7 +513,10 @@ def test_window_open_long_running_process_after_popen_counts_as_success():
     def _popen_keeps_running(argv):
         return _running_proc_mock()
 
-    with mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+    # Display-Vorpruefung (R-B3) deterministisch auf X11 gesetzt -- sonst
+    # wuerde Popen nie erreicht, der positive R-B2-Zweig bliebe ungeprueft.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
         ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_popen_keeps_running)
     assert ok is True
 
@@ -503,8 +525,96 @@ def test_window_open_failure_returns_false_for_inline_fallback():
     def _always_fails(argv):
         raise OSError("kein Emulator erreichbar (simuliert)")
 
-    ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_always_fails)
+    # DISPLAY gesetzt -- `which` bleibt hier bewusst UNgestubbt (reale
+    # Installationslage), das Ergebnis muss unabhaengig davon False sein.
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}):
+        ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_always_fails)
     assert ok is False, "ein fehlgeschlagener Fensterstart muss False liefern, damit der Aufrufer inline zeigt"
+
+
+# ── R-B3 (dieser Fix): Display-Vorpruefung VOR Tempdatei/Popen -- headless,
+#    Wayland-only (xterm abgewiesen/gnome-terminal gewaehlt), gesetztes
+#    DISPLAY als Gegenprobe ─────────────────────────────────────────────
+
+def test_window_open_headless_no_display_no_wayland_returns_false_before_tempfile_or_popen():
+    """R-B3: ganz ohne DISPLAY UND WAYLAND_DISPLAY darf `try_open_in_
+    external_terminal` NICHT einmal versuchen, eine Tempdatei anzulegen
+    oder `popen_fn` aufzurufen -- selbst wenn ein Emulator laut `shutil.
+    which` installiert ist (headless Host mit installiertem, aber
+    unbenutzbarem xterm)."""
+    popen_calls = []
+
+    def _popen_should_not_be_called(argv):
+        popen_calls.append(argv)
+        return _running_proc_mock()
+
+    tmp_calls = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def _spy_ntf(*a, **kw):
+        tmp_calls.append((a, kw))
+        return real_ntf(*a, **kw)
+
+    with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"), \
+         mock.patch.object(sheet_view.tempfile, "NamedTemporaryFile", side_effect=_spy_ntf):
+        ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_popen_should_not_be_called)
+    assert ok is False
+    assert popen_calls == [], "ohne jedes Display-Backend darf gar kein Prozessstart versucht werden"
+    assert tmp_calls == [], "ohne jedes Display-Backend darf keine Tempdatei entstehen"
+
+
+def test_window_open_matching_display_and_installed_emulator_reaches_popen_and_startup_check():
+    """Gegenprobe zu headless: DISPLAY gesetzt UND ein X11-faehiger
+    Emulator installiert -- die Display-Vorpruefung laesst den Start
+    tatsaechlich bis zum Startcheck (`Popen.wait`) durch; laeuft der
+    Prozess danach noch, gilt der Start als erfolgreich."""
+    with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+         mock.patch.object(sheet_view.shutil, "which", return_value="/usr/bin/xterm"):
+        ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=lambda argv: _running_proc_mock())
+    assert ok is True
+
+
+def test_window_open_wayland_only_with_only_xterm_installed_is_not_chosen_returns_false():
+    """R-B3: `xterm` braucht X11 (DISPLAY) -- unter reinem Wayland darf es
+    NICHT gewaehlt werden, selbst wenn `shutil.which` es als installiert
+    meldet. Ist xterm der EINZIGE installierte Kandidat, bleibt kein
+    adressierbarer Kandidat uebrig -> False, kein Popen."""
+    popen_calls = []
+
+    def _popen_should_not_be_called(argv):
+        popen_calls.append(argv)
+        return _running_proc_mock()
+
+    def _which_only_xterm(exe):
+        return "/usr/bin/xterm" if exe == "xterm" else None
+
+    with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": "wayland-0"}), \
+         mock.patch.object(sheet_view.shutil, "which", side_effect=_which_only_xterm):
+        ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_popen_should_not_be_called)
+    assert ok is False
+    assert popen_calls == [], "xterm darf unter reinem Wayland NICHT adressiert werden"
+
+
+def test_window_open_wayland_only_with_gnome_terminal_installed_reaches_popen():
+    """Gegenprobe zu oben: `gnome-terminal` laeuft laut `needs`-Praedikat
+    unter X11 ODER Wayland -- unter reinem Wayland MIT installiertem
+    gnome-terminal (und OHNE xterm) muss der GNOME-Weg tatsaechlich
+    erreicht werden."""
+    calls = []
+
+    def _fake_popen(argv):
+        calls.append(argv)
+        return _running_proc_mock()
+
+    def _which_only_gnome(exe):
+        return "/usr/bin/gnome-terminal" if exe == "gnome-terminal" else None
+
+    with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": "wayland-0"}), \
+         mock.patch.object(sheet_view.shutil, "which", side_effect=_which_only_gnome):
+        ok = sheet_view.try_open_in_external_terminal(["X"], popen_fn=_fake_popen)
+    assert ok is True
+    assert calls and calls[0][0] == "gnome-terminal", calls
 
 
 def test_bogen_falls_back_to_inline_display_on_window_failure_without_aborting_prompt():
@@ -561,8 +671,15 @@ def test_bogen_shows_inline_same_prompt_when_emulator_present_but_exits_immediat
 
         session, printed = _session(d, "k", ["/bogen", "Weiter geht's."])
 
-        fake_candidates = (("true", lambda title: []),)
-        with mock.patch.object(sheet_view, "_TERMINAL_CANDIDATES", fake_candidates), \
+        # 3-Tupel-Fake (Display-Vorpruefung, R-B3): drittes Element ist
+        # das `needs(has_x11, has_wayland)`-Praedikat des Kandidaten --
+        # hier bedingungslos True, da dieser Test den R-B2-Fruehausgangspfad
+        # prueft, nicht die Backend-Auswahl selbst. DISPLAY gesetzt, sonst
+        # wuerde die neue Vorpruefung schon vor `_TERMINAL_CANDIDATES`
+        # kurzschliessen.
+        fake_candidates = (("true", lambda title: [], lambda x11, wl: True),)
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99", "WAYLAND_DISPLAY": ""}), \
+             mock.patch.object(sheet_view, "_TERMINAL_CANDIDATES", fake_candidates), \
              mock.patch.object(sheet_view.shutil, "which", return_value="/bin/true"):
             text, control = session._readline_with_controls(
                 "Zug: ", context="Spielzug", history=[], speaker_pid="k", bypass_claim=True,
@@ -573,6 +690,39 @@ def test_bogen_shows_inline_same_prompt_when_emulator_present_but_exits_immediat
         out = "\n".join(printed)
         assert "Kilo" in out and "Geld: 321" in out, (
             f"bei frueh gescheitertem Fensterstart muss derselbe Bogen inline erscheinen:\n{out}"
+        )
+
+
+def test_bogen_shows_inline_same_prompt_when_headless_no_display_at_all():
+    """R-B3-Gegenstueck zu Test 13: hier GAR kein Display-Backend (DISPLAY
+    UND WAYLAND_DISPLAY geleert) statt eines frueh beendenden Prozesses.
+    Dieselbe sichere Konstruktion wie Test 13 (`_TERMINAL_CANDIDATES`-Fake
+    auf `/bin/true` statt eines echten Terminalemulators -- s. dortigen
+    Hinweis zur gebundenen `popen_fn`-Default) -- auch headless darf kein
+    echter Fensterstartversuch stattfinden: derselbe Bogen erscheint
+    inline, '/bogen' verbraucht keinen Zug, der naechste Eingabewert kommt
+    normal zurueck."""
+    with tempfile.TemporaryDirectory() as tmp_s:
+        d = Path(tmp_s)
+        save = full_v7_save("CHR-L", name="Lima", wallet=111)
+        _onboard(d, "l", save)
+        _publish(d, "l", save)
+
+        session, printed = _session(d, "l", ["/bogen", "Naechster Zug."])
+
+        fake_candidates = (("true", lambda title: [], lambda x11, wl: True),)
+        with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}), \
+             mock.patch.object(sheet_view, "_TERMINAL_CANDIDATES", fake_candidates), \
+             mock.patch.object(sheet_view.shutil, "which", return_value="/bin/true"):
+            text, control = session._readline_with_controls(
+                "Zug: ", context="Spielzug", history=[], speaker_pid="l", bypass_claim=True,
+            )
+        assert control is None and text == "Naechster Zug.", (
+            f"'/bogen' muss headless denselben Prompt fortsetzen, keinen Zug verbrauchen: {(text, control)!r}"
+        )
+        out = "\n".join(printed)
+        assert "Lima" in out and "Geld: 111" in out, (
+            f"headless muss derselbe Bogen inline erscheinen:\n{out}"
         )
 
 
