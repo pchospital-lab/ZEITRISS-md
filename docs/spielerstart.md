@@ -249,6 +249,24 @@ werden. Bei unklarem Ausgang bleibt die Runde angehalten, statt denselben
 Zug auf Verdacht erneut zu senden. Der Automatismus ist offline geprüft;
 seine vollständige Live-Abnahme steht separat aus.
 
+## Terminal offen halten (optional: tmux)
+
+Das Terminalfenster muss waehrend des gesamten `./zeitriss.sh`-Laufs offen
+bleiben. Wer dafuer nicht einfach das Fenster stehen lassen will, kann
+`tmux` nutzen: im selben Projektordner eine benannte Sitzung oeffnen
+(`tmux new-session -s zeitriss`) und darin `./zeitriss.sh` starten. Detach
+(Ctrl-b, danach `d`) laesst den Client im Hintergrund weiterlaufen, ohne
+das Terminal zu schliessen; `tmux attach -t zeitriss` holt dieselbe
+Sitzung spaeter zurueck. Im Copy-Mode (Ctrl-b, danach `[`) laesst sich im
+Scrollback nachlesen. Ghostty (oder ein anderer moderner Terminal-Emulator
+mit Tabs/Splits/Themes) ist dabei reine Darstellung -- optional, kein
+Teil von ZEITRISS selbst.
+
+**Wichtig:** tmux-Detach ist **keine Spielpause, kein Save und kein
+Schutz gegen einen Neustart/Reboot** -- der Client laeuft im Hintergrund
+einfach weiter. Pausieren (`/pause`) und Speichern (`!save`) bleiben
+ausschliesslich die vorhandenen ZEITRISS-Wege aus dem Abschnitt oben.
+
 ## Best Effort und SAVECOMPAT
 
 Besteht ein `!save`-Kandidat die Prüfung nicht, kann das System höchstens

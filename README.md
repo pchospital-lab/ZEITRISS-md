@@ -268,6 +268,10 @@ Kurz der ganze Weg von der Erstinstallation zum ersten Zug:
    Launcher über **`[4] Nach Updates suchen`** (ZIP- und Git-Installation
    gleich) — Details: [Setup-Guide](docs/setup-guide.md#updates-und-wartung).
 
+Soll das Terminal dabei im Hintergrund weiterlaufen, ohne das Fenster offen zu
+lassen, geht das optional über `tmux` — Details dazu im
+[Spielerstart-Leitfaden](docs/spielerstart.md#terminal-offen-halten-optional-tmux).
+
 Über **`charaktere`** wählst du eine Figur, erschaffst eine neue oder
 importierst einen vorhandenen Save. **`spielen`** führt dich zur
 Zusammenstellung deiner Runde. **`fortsetzen`** bringt dich später zu deinem

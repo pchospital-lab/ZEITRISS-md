@@ -2469,7 +2469,14 @@ class TuiSession:
             self._print(
                 "Charaktere -- [1] Auswaehlen/neu erstellen  [2] Importieren  "
                 "[3] Exportieren/ansehen  [6] Bogen anzeigen – letzter Speicherstand  "
-                "[7] Laden/Kontext aufbauen (Halt vor erstem Zug)"
+                # F2 (ZR-SPIELANSCHLUSS-FEINSCHLIFF-20261205, Humanplay-Beleg
+                # Rohz.1522-1532/2663-2676): reine Textergaenzung -- grenzt
+                # diesen Weg (gespeicherten Stand neu laden) sichtbar gegen
+                # 'Solo-Fortsetzen' ab und nennt die Chat-Entsprechung
+                # '!laden' (masterprompt_v6.md Z.766 'derselbe Load-Pfad'),
+                # kein neuer Dispatch, keine neue Lade-Autoritaet.
+                "[7] Laden/Kontext aufbauen (gespeicherten Stand laden, Halt vor erstem Zug; "
+                "Chat-Entsprechung: '!laden')"
                 + extra_lines + " (/zurueck fuer Hauptmenue)"
             )
             text, control = self._readline_with_controls(
@@ -11313,7 +11320,14 @@ class TuiSession:
             ))
         else:
             actions.append((
-                "Solo-Fortsetzen (eigener aktueller Stand)",
+                # F2 (ZR-SPIELANSCHLUSS-FEINSCHLIFF-20261205, Humanplay-Beleg
+                # Rohz.1522-1532/2663-2676): reine Textergaenzung -- grenzt
+                # diesen Weg (Weiterspielen mit dem eigenen aktuellen Stand --
+                # die Karte erscheint NACH erfolgreichem Abschnittsabschluss,
+                # daher kein 'offener Stand' mehr, N2-Nachzug #3326) sichtbar
+                # gegen '[7] Laden/Kontext aufbauen' (gespeicherten Stand neu
+                # laden) ab, kein neuer Dispatch, kein neuer Alias.
+                "Solo-Fortsetzen (mit deinem aktuellen eigenen Stand weiterspielen)",
                 lambda: io._cmd_menu_fortsetzen(),
             ))
         for i, (label, _handler) in enumerate(actions, start=1):
@@ -12475,6 +12489,35 @@ class TuiSession:
                 )
             else:
                 self._print(f"Abschnitt nicht abgeschlossen ({outcome.completion.reason}) — kann fortgesetzt werden.")
+                # F1 (ZR-SPIELANSCHLUSS-FEINSCHLIFF-20261205, Humanplay-Beleg
+                # Rohz.3541): die bisherige Zeile sagte NUR, DASS fortgesetzt
+                # werden kann, nicht WIE -- additive Zusatzzeile, GENAU hier
+                # (deckt sowohl den Solo-Fall, `table.members`-Einzelbesetzung,
+                # als auch den echten Mehrspieler-Tisch ab, da beide ueber
+                # `_run_table_round` an dieser Stelle ankommen). Verweist nur
+                # auf den bestehenden Hauptmenue-Eintrag (`boot_menu_entries`
+                # 'fortsetzen'/'Fortsetzen'), kein neuer Weg, kein Autoweiterlauf.
+                # F1-Nachzug (#3326): die persoenliche Hauptmenue-'Fortsetzen'-
+                # Wegweisung NUR, wenn sie fuer DIESEN Betreiber (self) wahr ist --
+                # seine eigene gelockte Fortsetzen-Karte zeigt auf GENAU diesen
+                # pausierten Tisch. Reuse derselben Resume-Autoritaet wie
+                # Erfolgskarte/_stop_notice_personal_lines (`_build_resume_card`,
+                # `open_section_id == locked_table_id`, s. tui.py:4059). KEINE
+                # neue Resume-Autoritaet, KEIN Dispatcherumbau. Ein figurfreier
+                # Betreiber (kein chrononaut) ODER ein Betreiber mit einem anderen
+                # aktuellen Stand (open_section_id != table.table_id) bekommt die
+                # persoenliche Zeile NICHT; die generische "kann fortgesetzt
+                # werden"-Zeile oben bleibt fuer ihn stehen.
+                _f1_resume_card = self._build_resume_card(participant_id=self.participant_id)
+                if (
+                    _f1_resume_card is not None
+                    and _f1_resume_card.chrononaut_id is not None
+                    and _f1_resume_card.open_section_id == table.table_id
+                ):
+                    self._print(
+                        "Naechster Schritt: im Hauptmenue den Eintrag 'Fortsetzen' waehlen, "
+                        "um an diesem offenen Stand weiterzumachen."
+                    )
                 self._print_group_save_hold_status_lines(table, outcome.completion.missing, drivers)
                 # ZR-PLAYTEST-ANSCHLUSS-20261125 (Linus-Fix): additiv NACH der
                 # bestehenden Statuszeile -- deckt GENAU den Fall ab, den
