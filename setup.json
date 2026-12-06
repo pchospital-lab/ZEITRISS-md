@@ -19,7 +19,11 @@
     "code_interpreter": false,
     "web_search": false,
     "citations": false,
-    "usage": false
+    "usage": false,
+    "builtin_tools": false,
+    "memory": false,
+    "terminal": false,
+    "status_updates": false
   },
   "suggestions": [
     "Spiel starten (solo klassisch)",

@@ -1486,6 +1486,10 @@ Update).
 | `web_search` | ❌ aus |
 | `citations` | ❌ aus |
 | `usage` | ❌ aus |
+| `builtin_tools` | ❌ aus (unnötige Assistenz) |
+| `memory` | ❌ aus (unnötige Assistenz) |
+| `terminal` | ❌ aus (unnötige Assistenz) |
+| `status_updates` | ❌ aus (reine Anzeige, bewusst explizit gesetzt) |
 
 Vorher stand `capabilities: null` im Payload (OpenWebUI-Default, undefiniert
 und instabil zwischen Versionen). Der Golden-Block in `setup.json` (Top-Level

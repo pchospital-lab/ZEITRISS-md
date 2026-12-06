@@ -79,6 +79,15 @@ GOLDEN_CAPABILITIES = {
     "web_search": False,
     "citations": False,
     "usage": False,
+    # ZR-OWUI-CAPS-LOCKDOWN-20261206-r1: unnoetige Assistenzfaehigkeiten
+    # explizit aus, statt serverseitig undefiniert (Live-Preset trug diese
+    # 4 Keys bisher gar nicht). status_updates ist reine Anzeige (Tool-/
+    # Statusstream) ohne eigene Assistenzfunktion -- mit allen Tool-
+    # Faehigkeiten aus gibt es nichts anzuzeigen, daher ebenfalls False.
+    "builtin_tools": False,
+    "memory": False,
+    "terminal": False,
+    "status_updates": False,
 }
 
 # B5-Fix (02_NACHARBEIT.md Gruppe B.5, O2/O6): "Lokale Route erbt weder
@@ -94,6 +103,13 @@ LOCAL_TEXT_ONLY_CAPABILITIES = {
     "web_search": False,
     "citations": False,
     "usage": False,
+    # ZR-OWUI-CAPS-LOCKDOWN-20261206-r1: dieselben 4 neuen Keys wie
+    # GOLDEN_CAPABILITIES, konsistent all-false (lokale Textroute erbt
+    # ohnehin keine Assistenz-/Toolfaehigkeiten).
+    "builtin_tools": False,
+    "memory": False,
+    "terminal": False,
+    "status_updates": False,
 }
 
 
@@ -7006,7 +7022,7 @@ def run_setup(repo: Path, cfg: dict, opts: Optional[dict] = None) -> None:
     print(f"  Knowledge:     {len(kb_files)} Dateien")
     print(f"  Temperature:   {params.get('temperature', 0.8)}")
     print(f"  Max Tokens:    {params.get('max_tokens', 64000)}")
-    print(f"  Capabilities:  vision+file_upload an; image_generation/code_interpreter/web_search/citations/usage aus")
+    print(f"  Capabilities:  vision+file_upload an; image_generation/code_interpreter/web_search/citations/usage/builtin_tools/memory/terminal/status_updates aus")
     print()
 
     # HARTER Abbruch bei fehlenden Wissensdateien VOR der Spielstart-Anleitung:
