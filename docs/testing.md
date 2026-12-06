@@ -318,7 +318,8 @@ Vor jedem Playtest **> $5 Kosten oder > 40 Turns**:
 
    Soll: `capabilities` = `{vision:true, file_upload:true,
    image_generation:false, code_interpreter:false, web_search:false,
-   citations:false, usage:false}`; `params.temperature` = `0.8`,
+   citations:false, usage:false, builtin_tools:false, memory:false,
+   terminal:false, status_updates:false}`; `params.temperature` = `0.8`,
    `params.max_tokens` = `64000`, `params.reasoning_effort` = `"low"`
    (nur bei Anthropic-Varianten — `zeitriss-v426-deepseek` hat **keinen**
    `reasoning_effort`-Key). `top_p`/`frequency_penalty` dürfen **nicht**
