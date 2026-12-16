@@ -76,6 +76,7 @@ from mmo_sim.adapters.base import (  # noqa: E402
 from mmo_sim.adapters.factories import (  # noqa: E402
     default_gm_transport_factory as _default_gm_transport_factory,
     default_persona_driver_factory as _default_persona_driver_factory,
+    default_player_driver_factory as _default_player_driver_factory,
     GM_ROUTE_KB_UNVERIFIED,
 )
 
@@ -601,6 +602,13 @@ def main(argv: list[str] | None = None) -> int:
         # Umgebungskonfiguration liefert der erste Persona-Einladungsversuch
         # eine klare Fehlermeldung (s. `_default_persona_driver_factory`).
         persona_driver_factory=_default_persona_driver_factory(data_dir),
+        # A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): getrennte
+        # Factory NUR fuer den KI-Leader-Sitz -- ohne konfiguriertes
+        # Player-Ziel (`ZEITRISS_LOCAL_PLAYER_*`) delegiert sie intern 1:1
+        # an dieselbe Persona-Aufloesung wie oben (s. `_default_player_
+        # driver_factory`-Docstring), der TUI-Normalweg bleibt also ohne
+        # Player-Ziel bytegleich zu vor diesem Nachzug.
+        player_driver_factory=_default_player_driver_factory(data_dir),
         host_capable=host_capable,
     )
     # R3 G1: beide Flags sind additiv und wirken NUR, wenn ausdruecklich

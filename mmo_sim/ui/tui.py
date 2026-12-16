@@ -992,6 +992,7 @@ class TuiSession:
         gm_transport_factory: Callable[[], object] | None = None,
         exports_dir: str | Path | None = None,
         persona_driver_factory: Callable[[str], object] | None = None,
+        player_driver_factory: Callable[[str], object] | None = None,
         ascii_fallback: bool = False,
         host_capable: bool = True,
         input_ready_fn: Callable[[float], bool] | None = None,
@@ -1117,6 +1118,15 @@ class TuiSession:
         # ohne Konfiguration bleibt eine Persona-Einladung eine ehrliche
         # Fehlermeldung statt eines stillen Fallbacks (03 §4).
         self.persona_driver_factory = persona_driver_factory
+        # A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): optionale,
+        # vom Aufrufer getrennt uebergebene Spielervertreter-Factory -- NUR
+        # an den beiden Leader-Sitz-Konstruktionsstellen unten verwendet
+        # (`leader_driver_factory = self.player_driver_factory or self.
+        # persona_driver_factory`). `None` (JEDER bestehende Aufrufer ohne
+        # dieses Keyword, z.B. `mmo_sim/lab/cli.py`): der Leader-Sitz nutzt
+        # unveraendert `self.persona_driver_factory`, bytegleich zu vor
+        # diesem Nachzug.
+        self.player_driver_factory = player_driver_factory
         # SPIELFLUSS-SPEC.md ("Aktive Gruppe / Ausschluss"): rein In-Memory
         # fuer DIESE Sitzung -- KEINE neue Community-Struktur, nur eine
         # Markierung, welche bereits bestaetigten Community-Personas fuer
@@ -3825,7 +3835,14 @@ class TuiSession:
             return
         leader_driver = None
         if leader_persona_id:
-            if self.persona_driver_factory is None:
+            # A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): der interne
+            # Spielervertreter (KI-Leader-Sitz) nutzt die eigene, separat
+            # konfigurierbare Player-Factory, falls vorhanden -- UNGESETZT
+            # delegiert `default_player_driver_factory` bereits intern 1:1
+            # an dieselbe Persona-Aufloesung, dieser Fallback hier greift nur
+            # fuer Aufrufer, die dieses Keyword nie gesetzt haben (z.B. Lab).
+            leader_driver_factory = self.player_driver_factory or self.persona_driver_factory
+            if leader_driver_factory is None:
                 self._print(
                     f"Fortsetzen nicht moeglich: KI-Leader '{leader_persona_id}' erfordert eine "
                     "konfigurierte Persona-Anbindung (persona_driver_factory) — hier nicht konfiguriert."
@@ -3840,7 +3857,7 @@ class TuiSession:
             # Menschen-Tisch erreicht diese Zeile nie.
             self._require_host(f"Fortsetzen: KI-Leader '{leader_persona_id}' treiben")
             try:
-                leader_driver = self.persona_driver_factory(leader_persona_id)
+                leader_driver = leader_driver_factory(leader_persona_id)
             except Exception:
                 self._print(self._opaque_boundary_error(f"Fortsetzen: KI-Leader '{leader_persona_id}' nicht moeglich"))
                 return
@@ -10294,7 +10311,11 @@ class TuiSession:
             # A24/D4 (WEGKARTE §8, D2-Entscheidungsvertrag, D4-Gate):
             # eine KI-Leaderrolle ist KEINE Annahme ohne echte, protokollierte
             # Zusage -- derselbe Vertrag wie eine Gasteinladung.
-            if self.persona_driver_factory is None:
+            # A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): s.
+            # ausfuehrlicher Kommentar an der analogen Stelle in
+            # `_resume_bound_table` oben -- identischer Fallback-Vertrag.
+            leader_driver_factory = self.player_driver_factory or self.persona_driver_factory
+            if leader_driver_factory is None:
                 self._print(
                     f"KI-Leader '{leader_persona_id}' erfordert eine konfigurierte Persona-Anbindung "
                     "(persona_driver_factory) — hier nicht konfiguriert, kein Spielstart."
@@ -10326,7 +10347,7 @@ class TuiSession:
             # KI-Leader einladen/treiben IST eine Hostaktion.
             self._require_host(f"KI-Leader '{leader_persona_id}' einladen/treiben")
             try:
-                leader_driver = self.persona_driver_factory(leader_persona_id)
+                leader_driver = leader_driver_factory(leader_persona_id)
             except Exception:
                 self._print(self._opaque_boundary_error(f"KI-Leader '{leader_persona_id}' nicht moeglich"))
                 return

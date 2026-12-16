@@ -520,6 +520,69 @@ def default_persona_driver_factory(data_dir: Path, profile: str | None = None):
     return factory
 
 
+def default_player_driver_factory(data_dir: Path, profile: str | None = None):
+    """A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): Spielervertreter-
+    Treiber-Factory, PARALLEL zu `default_persona_driver_factory` oben --
+    NUR fuer den KI-Leader-Sitz (= interner Spielervertreter,
+    `mmo_sim/ui/tui.py:3843`/`:10329`). NICHT fuer NPC-Gaeste und NICHT
+    fuer den GM (beide bleiben unveraendert am Hauptlokalziel ueber
+    `default_persona_driver_factory`/`default_gm_transport_factory`) --
+    kein globales Persona-Override.
+
+    Liest pro Aufruf frisch (kein Modul-/Prozessstatus gecacht, identisch
+    zu `local_model_profile.resolve_local_profile`s eigenem Vertrag), ob
+    ein vollstaendiges Player-Ziel konfiguriert ist (alle drei
+    `ZEITRISS_LOCAL_PLAYER_*`-Felder, s. `scripts/local_model_profile.py`):
+
+    - GESETZT: baut einen EIGENEN `PersonaApiDriver` auf dieses Ziel
+      (`is_dollar_billed=False` -- verbucht, aber budgetneutral; NIEMALS
+      `is_human_driver`, s. `core/runtime.py:_admitted_decision`).
+    - UNGESETZT (kein lesbares lokales Profil, Provider != 'local', ODER
+      das Player-Feldtrio fehlt komplett): delegiert 1:1 an
+      `default_persona_driver_factory(data_dir, profile)` -- DERSELBE
+      Treiber, derselbe Code-/Env-/Fehlerpfad wie vor diesem Nachzug, der
+      Leader-Sitz verhaelt sich dann exakt wie heute.
+
+    Ein haltendes lokales Profil (`ProfileHold`, z.B. widerspruechliche
+    Env-Werte) stoppt sichtbar (RuntimeError) statt stillschweigend auf
+    den Fallback auszuweichen -- derselbe fail-closed-Vertrag wie
+    `local_model_profile.ProfileHold` selbst verlangt."""
+    fallback_factory = default_persona_driver_factory(data_dir, profile)
+
+    def factory(persona_key: str):
+        try:
+            import sys as _sys
+            repo_root = Path(__file__).resolve().parents[2]
+            scripts_dir = str(repo_root / "scripts")
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import setup as _setup_module
+        except Exception:
+            return fallback_factory(persona_key)
+        try:
+            provider, local_profile, hold_reason = _setup_module.resolve_model_provider()
+        except Exception:
+            return fallback_factory(persona_key)
+        if provider == "hold":
+            raise RuntimeError(
+                f"Lokales Modell-Profil haelt: {hold_reason} -- kein automatischer "
+                "Cloudfallback fuer den Spielervertreter."
+            )
+        if provider != "local" or local_profile is None or local_profile.player_base_url is None:
+            return fallback_factory(persona_key)
+        from .persona_api import PersonaApiConfig, PersonaApiDriver
+        config = PersonaApiConfig(
+            base_url=local_profile.player_base_url,
+            api_key=local_profile.player_api_key,
+            model=local_profile.player_model,
+            max_tokens=local_profile.player_max_tokens,
+            is_dollar_billed=False,
+        )
+        return PersonaApiDriver(config, persona_key)
+
+    return factory
+
+
 # F1-N1 WP5a (PF3.GM): Sentinel fuer "KB-Read versucht, aber fehlgeschlagen"
 # (Auth-/Verbindungs-/Preset-Fehler TROTZ vorhandenem OWUI-Key), erzeugt von
 # `scripts/mmo_sim.py:_resolve_active_gm_route` und hier als `kb_id`
