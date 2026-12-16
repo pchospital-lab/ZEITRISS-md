@@ -982,23 +982,59 @@ später ohne Neueingabe). Start-Grenzwerte: 4096 Output-Tokens für GM,
 400 für Personas (`ZEITRISS_LOCAL_GM_MAX_TOKENS`/`_PERSONA_MAX_TOKENS`) —
 bewusst konservative Startwerte, keine Zusage über Antwortqualität.
 
-**Reasoning-Fallback (GM + Personas):** Liefert das lokale Modell (z. B.
-ein Reasoning-Modell wie Nemotron) den finalen Text im
-`reasoning_content`- oder `reasoning`-Feld statt in `content`
-(OpenAI-Reasoning-Konvention), liest `persona_api` zusätzlich dort nach,
-falls `content` leer bleibt. Sind alle drei Felder leer, wird bewusst ein
-lauter `ProviderUnavailableError` ausgelöst — kein stiller Leer-Turn. Die
-Produkt-Env-Oberfläche bleibt dabei unverändert (siehe die Felder oben:
-`ZEITRISS_MODEL_PROVIDER`, `ZEITRISS_LOCAL_BASE_URL`, `ZEITRISS_LOCAL_MODEL`,
-`ZEITRISS_LOCAL_API_KEY`, `ZEITRISS_LOCAL_OWUI_BASE_URL`,
-`ZEITRISS_LOCAL_GM_MAX_TOKENS`, `ZEITRISS_LOCAL_PERSONA_MAX_TOKENS`).
+**Antwortvertrag bei leerem `content` (GM + Personas):** Liefert das
+lokale Modell (z. B. ein Reasoning-Modell wie Nemotron) den finalen Text
+nicht in `content`, gilt derselbe geteilte Vertrag fuer BEIDE Pfade
+(`persona_api.py` UND den echten Produktions-GM-Pfad `owui_client.py`):
 
-**Offene Grenze:** Der GM-lokal-Pfad läuft produktiv über OpenWebUI
-(`owui_client.py`), der dort nur `content` liest. Ob OWUI serverseitig
-`reasoning` nach `content` normalisiert, ist unbewiesen — eine Live-Probe
-gegen OWUI steht aus und ist operator-gated. Direkte-Endpoint-Reasoning
-(ohne OWUI dazwischen) ist durch den Fallback oben abgedeckt; GM-durch-
-OWUI mit einem Reasoning-Modell ist noch zu verifizieren.
+- Ist `content` gefuellt, wird er unveraendert verwendet — unabhaengig
+  davon, ob zusaetzlich `reasoning_content`/`reasoning` gefuellt sind.
+- Ist `content` leer/fehlt UND die Antwort wurde abgeschnitten
+  (`finish_reason="length"`), wird ein lauter Truncation-Fehler
+  ausgeloest — kein stiller Leer-Turn bei erschoepftem Ausgabelimit.
+- Ist `content` leer/fehlt sonst (auch wenn `reasoning_content`/
+  `reasoning` gefuellt sind), wird ein lauter `ProviderUnavailableError`
+  ausgeloest. Ein gefuelltes Reasoning-Feld wird NICHT still als Antwort
+  uebernommen — rohes Reasoning ist keine fertige Erzaehler-/
+  Spielerantwort.
+
+Die Produkt-Env-Oberfläche bleibt dabei unverändert (siehe die Felder
+oben: `ZEITRISS_MODEL_PROVIDER`, `ZEITRISS_LOCAL_BASE_URL`,
+`ZEITRISS_LOCAL_MODEL`, `ZEITRISS_LOCAL_API_KEY`,
+`ZEITRISS_LOCAL_OWUI_BASE_URL`, `ZEITRISS_LOCAL_GM_MAX_TOKENS`,
+`ZEITRISS_LOCAL_PERSONA_MAX_TOKENS`).
+
+**Offene Grenze:** Ob ein konkretes Nemotron-Deployment die finale
+Antwort tatsaechlich (auch) in `reasoning_content` legt, statt in
+`content`, ist ohne Live-Zugang unbelegt (das Gateway war zum Zeitpunkt
+dieser Korrektur gesperrt). Ein spaeterer, verifizierter Opt-in ("nutze
+Reasoning als Antwort, wenn konkret belegt") waere separat beauftragte
+Folgearbeit — aktuell gilt der obige fail-closed-Vertrag ausnahmslos.
+
+### Optionales Player-Ziel fuer den internen Spielervertreter
+
+Zusaetzlich zum Hauptlokalziel oben (bedient GM + alle Personas seriell)
+kann der **interne Spielervertreter** (der KI-Leader-Sitz, falls als
+Persona statt als Mensch gefuehrt) optional ein EIGENES zweites lokales
+Ziel nutzen — z. B. ein anderes Modell/einen anderen Server als GM/NPC-
+Personas. Vier zusaetzliche, rein manuell in `~/.openwebui_env` zu
+setzende Felder (noch keine Launcher-Menuefuehrung):
+
+```
+ZEITRISS_LOCAL_PLAYER_BASE_URL=http://<host>:<port>/v1
+ZEITRISS_LOCAL_PLAYER_MODEL=<served-model-id>
+ZEITRISS_LOCAL_PLAYER_API_KEY=<eigener-lokaler-token>
+ZEITRISS_LOCAL_PLAYER_MAX_TOKENS=400   # optional, Default 400
+```
+
+**UNGESETZT** (keines der drei Pflichtfelder vorhanden): Verhalten
+unveraendert — der Spielervertreter nutzt wie bisher das Hauptlokalziel.
+**GESETZT** (alle drei Pflichtfelder vorhanden): NUR der Spielervertreter-
+Sitz wechselt auf dieses Ziel; GM und alle NPC-Personas bleiben
+unveraendert am Hauptlokalziel. Die drei Pflichtfelder muessen gemeinsam
+gesetzt sein oder gemeinsam fehlen — ein nur teilweise gesetztes Trio haelt
+sichtbar (kein Raten, welches Feld gemeint war). Dieselbe Validierung
+(URL-/Secret-/Steuerzeichenpruefung) wie beim Hauptziel gilt unveraendert.
 
 ### Lokal-GPU-Variante (Ollama, ungetestet)
 

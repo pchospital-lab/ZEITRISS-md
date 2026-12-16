@@ -668,6 +668,15 @@ Sonst landet ein Bug im Playtest, der eigentlich schon in der CI auffällt.
   Produktpfad)" ergänzt: `PLAYER_BASE_URL`/`PLAYER_API_KEY`/`PLAYER_MODEL`
   in `solo_journey.py` dokumentiert, klar vom Produkt-Reasoning-Fallback
   (siehe Setup-Guide §Lokaler Modellserver) abgegrenzt.
+- **2026-12-16 (Nachzug)** — Produktseite korrigiert: der dort vorher
+  dokumentierte Reasoning-Fallback (`content or reasoning_content or
+  reasoning`) ist fail-closed ersetzt (siehe Setup-Guide §Lokaler
+  Modellserver, Abschnitt "Antwortvertrag bei leerem `content`"); zusätzlich
+  ein optionales, vom Hauptlokalziel getrenntes Player-Ziel für den
+  internen Spielervertreter (Leader-Sitz) ergänzt. Der oben beschriebene
+  QA-interne `group-harness.py`-Gap (ausschließlich `content`, kein
+  Reasoning-Fallback) bleibt unverändert bestehen — betrifft nur diesen
+  Harness, nicht den Produktpfad.
 
 ---
 
