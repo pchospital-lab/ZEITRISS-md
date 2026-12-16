@@ -101,6 +101,17 @@ python3 episode1-mini.py                 # Solo-Smoke
 `w10-schwelle-probe.py` wurde 2026-09-14 von hardcoded Port 3000 auf 8080
 gezogen. Der frühere Port-3000-Drift (Migration 0.9.1) ist damit erledigt.*
 
+### Lokaler Spielervertreter (QA-intern, kein Produktpfad)
+
+`internal/qa/harness/solo_journey.py` akzeptiert zusätzlich `PLAYER_BASE_URL`,
+`PLAYER_API_KEY`, `PLAYER_MODEL` (Default unverändert: `OPENWEBUI_URL`,
+`OPENWEBUI_API_KEY`, `anthropic/claude-sonnet-4.6`). Damit lässt sich die
+Spielerseite dieses Harness auf ein eigenes lokales Modell (z. B. Qwen)
+legen — text-only, budget-neutral, ohne dass sich etwas an der SL-/
+Persona-Produktseite ändert. Das ist eine QA-interne Testkonfiguration
+für diesen Harness, **keine** OpenClaw-Subagentenrolle und kein
+Produktschema.
+
 **Begriffe im Guide:**
 
 - **Smoke** — kurzer (< 60 s) CI-Test, `bash scripts/smoke.sh`
@@ -647,6 +658,10 @@ Sonst landet ein Bug im Playtest, der eigentlich schon in der CI auffällt.
   Faithful 5er, Split/Merge als Legacy-Import-Kompatibilität, DEFERRED-Liste)
   für Agenten mit reinem Repo-Zugriff, ohne den privaten
   `internal/qa/harness/`-Python-Orchestrator vorauszusetzen.
+- **2026-12-16** — Abschnitt "Lokaler Spielervertreter (QA-intern, kein
+  Produktpfad)" ergänzt: `PLAYER_BASE_URL`/`PLAYER_API_KEY`/`PLAYER_MODEL`
+  in `solo_journey.py` dokumentiert, klar vom Produkt-Reasoning-Fallback
+  (siehe Setup-Guide §Lokaler Modellserver) abgegrenzt.
 
 ---
 

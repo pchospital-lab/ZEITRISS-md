@@ -982,6 +982,24 @@ später ohne Neueingabe). Start-Grenzwerte: 4096 Output-Tokens für GM,
 400 für Personas (`ZEITRISS_LOCAL_GM_MAX_TOKENS`/`_PERSONA_MAX_TOKENS`) —
 bewusst konservative Startwerte, keine Zusage über Antwortqualität.
 
+**Reasoning-Fallback (GM + Personas):** Liefert das lokale Modell (z. B.
+ein Reasoning-Modell wie Nemotron) den finalen Text im
+`reasoning_content`- oder `reasoning`-Feld statt in `content`
+(OpenAI-Reasoning-Konvention), liest `persona_api` zusätzlich dort nach,
+falls `content` leer bleibt. Sind alle drei Felder leer, wird bewusst ein
+lauter `ProviderUnavailableError` ausgelöst — kein stiller Leer-Turn. Die
+Produkt-Env-Oberfläche bleibt dabei unverändert (siehe die Felder oben:
+`ZEITRISS_MODEL_PROVIDER`, `ZEITRISS_LOCAL_BASE_URL`, `ZEITRISS_LOCAL_MODEL`,
+`ZEITRISS_LOCAL_API_KEY`, `ZEITRISS_LOCAL_OWUI_BASE_URL`,
+`ZEITRISS_LOCAL_GM_MAX_TOKENS`, `ZEITRISS_LOCAL_PERSONA_MAX_TOKENS`).
+
+**Offene Grenze:** Der GM-lokal-Pfad läuft produktiv über OpenWebUI
+(`owui_client.py`), der dort nur `content` liest. Ob OWUI serverseitig
+`reasoning` nach `content` normalisiert, ist unbewiesen — eine Live-Probe
+gegen OWUI steht aus und ist operator-gated. Direkte-Endpoint-Reasoning
+(ohne OWUI dazwischen) ist durch den Fallback oben abgedeckt; GM-durch-
+OWUI mit einem Reasoning-Modell ist noch zu verifizieren.
+
 ### Lokal-GPU-Variante (Ollama, ungetestet)
 
 > ⚠️ **Nicht kalibriert, DIY-Terrain.** Wir testen und optimieren
