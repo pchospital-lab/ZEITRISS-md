@@ -48,7 +48,7 @@ API_KEY = os.environ.get("OPENWEBUI_API_KEY", "")
 SL_MODEL = "zeitriss-v426-uncut"
 # Stage-C-Fix (interner Spielervertreter): PLAYER_MODEL + eigener Base-URL/
 # Key per Env ueberschreibbar, Default bleibt der bisherige Wert -- so kann
-# ein lokaler Vertreter (z.B. Qwen@127.0.0.1:18012/v1) ohne Produktumbau an
+# ein lokaler Vertreter (z.B. Qwen@127.0.0.1:<PORT>/v1) ohne Produktumbau an
 # die Stelle des Sonnet-Spielers treten, ohne bestehende Laeufe zu kippen.
 PLAYER_MODEL = os.environ.get("PLAYER_MODEL", "anthropic/claude-sonnet-4.6")
 PLAYER_BASE_URL = os.environ.get("PLAYER_BASE_URL", BASE_URL)

@@ -83,7 +83,7 @@ def test_solo_journey_player_env_defaults_unchanged():
 
 def test_solo_journey_player_env_override_points_at_separate_endpoint():
     """Mit PLAYER_BASE_URL/PLAYER_API_KEY/PLAYER_MODEL gesetzt (z.B. fuer
-    Qwen@127.0.0.1:18012/v1) geht der Spieler-Call an den ueberschriebenen
+    Qwen@127.0.0.1:<PORT>/v1) geht der Spieler-Call an den ueberschriebenen
     Endpunkt -- die SL-Base-URL (toter Port) wird dabei NICHT beruehrt."""
     with FakeHTTPServer([(200, {"choices": [{"message": {"content": "qwen antwortet"}}], "usage": {}})]) as player_srv:
         with patch.dict("os.environ", {
