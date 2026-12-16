@@ -46,7 +46,13 @@ from owui_client import OWUIChat, stateless_completion  # noqa: E402
 BASE_URL = os.environ.get("OPENWEBUI_URL", "http://127.0.0.1:8080")
 API_KEY = os.environ.get("OPENWEBUI_API_KEY", "")
 SL_MODEL = "zeitriss-v426-uncut"
-PLAYER_MODEL = "anthropic/claude-sonnet-4.6"
+# Stage-C-Fix (interner Spielervertreter): PLAYER_MODEL + eigener Base-URL/
+# Key per Env ueberschreibbar, Default bleibt der bisherige Wert -- so kann
+# ein lokaler Vertreter (z.B. Qwen@127.0.0.1:18012/v1) ohne Produktumbau an
+# die Stelle des Sonnet-Spielers treten, ohne bestehende Laeufe zu kippen.
+PLAYER_MODEL = os.environ.get("PLAYER_MODEL", "anthropic/claude-sonnet-4.6")
+PLAYER_BASE_URL = os.environ.get("PLAYER_BASE_URL", BASE_URL)
+PLAYER_API_KEY = os.environ.get("PLAYER_API_KEY", API_KEY)
 KB_ID = "9ad88aff-f881-4920-9fca-75094294ead8"  # live Preset-KB (ZEITRISS 4.2.6 Regelwerk: 19 Files, 1313 Emb, 384-dim MiniLM; verifiziert 2026-09-14)
 
 PRICE_IN, PRICE_OUT = 3.0, 15.0     # Sonnet-4.6 USD/1M, nur Anzeige
@@ -163,7 +169,7 @@ def persona_turn(persona: dict, sl_text: str, roll_summary: str) -> str:
         ctx += f"Was bisher in dieser Session geschah (Kurzverlauf):\n{roll_summary}\n\n"
     ctx += "Was tippst du jetzt in den Chat?"
     return stateless_completion(
-        BASE_URL, API_KEY, PLAYER_MODEL,
+        PLAYER_BASE_URL, PLAYER_API_KEY, PLAYER_MODEL,
         system=persona["system"], user=ctx,
         temperature=0.9, max_tokens=320, timeout=TIMEOUT_PERSONA)
 

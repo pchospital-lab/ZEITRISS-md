@@ -21,7 +21,14 @@ import urllib.request, urllib.error
 BASE_URL = os.environ.get("OPENWEBUI_URL", "http://127.0.0.1:8080")
 API_KEY  = os.environ["OPENWEBUI_API_KEY"]
 SL_MODEL = "zeitriss-v426-uncut"          # OpenWebUI-Preset
-PLAYER_MODEL = "anthropic/claude-sonnet-4.6"  # Direkt via OpenWebUI-Router
+# Stage-C-Fix (interner Spielervertreter): PLAYER_MODEL + eigener Base-URL/
+# Key per Env ueberschreibbar, Default bleibt der bisherige Wert (weiterhin
+# via OpenWebUI-Router) -- so kann ein lokaler Vertreter (z.B.
+# Qwen@127.0.0.1:18012/v1) ohne Produktumbau an die Stelle des Sonnet-
+# Spielers treten, ohne bestehende Laeufe zu kippen.
+PLAYER_MODEL = os.environ.get("PLAYER_MODEL", "anthropic/claude-sonnet-4.6")
+PLAYER_BASE_URL = os.environ.get("PLAYER_BASE_URL", BASE_URL)
+PLAYER_API_KEY = os.environ.get("PLAYER_API_KEY", API_KEY)
 KB_ID    = "9ad88aff-f881-4920-9fca-75094294ead8"  # live Preset-KB (ZEITRISS 4.2.6 Regelwerk: 19 Files, 1313 Emb, 384-dim MiniLM; verifiziert 2026-09-14)
 
 # --- Pfade (2026-04-27 Cleanup: env-überschreibbar, Default = neue Workspace-Struktur) ---
@@ -311,14 +318,21 @@ PHASE3_SCENARIO = {
 }
 
 # ─── API helpers ──────────────────────────────────────────────────────────────
-def _post(path: str, body: dict, timeout: int = 420) -> dict:
+def _post(path: str, body: dict, timeout: int = 420,
+          base_url: str | None = None, api_key: str | None = None) -> dict:
+    # Stage-C-Fix: base_url/api_key optional ueberschreibbar (Default =
+    # bisherige Globals BASE_URL/API_KEY) -- erlaubt player_turn(), einen
+    # abweichenden internen Spielervertreter anzusprechen, ohne diese
+    # Funktion fuer den SL-Pfad zu veraendern.
+    url = (base_url or BASE_URL) + path
+    key = api_key if api_key is not None else API_KEY
     data = json.dumps(body).encode()
     req = urllib.request.Request(
-        BASE_URL + path,
+        url,
         data=data,
         method="POST",
         headers={
-            "Authorization": f"Bearer {API_KEY}",
+            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         },
     )
@@ -374,6 +388,8 @@ def player_turn(persona_key: str, sl_text: str, history_hint: str = "") -> str:
             "stream": False,
         },
         timeout=60,
+        base_url=PLAYER_BASE_URL,
+        api_key=PLAYER_API_KEY,
     )
     return resp["choices"][0]["message"]["content"].strip()
 

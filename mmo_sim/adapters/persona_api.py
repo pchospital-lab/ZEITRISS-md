@@ -177,8 +177,17 @@ class PersonaApiDriver:
         latency = time.time() - t0
         self.request_count += 1
         try:
-            content = resp["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as e:
+            message = resp["choices"][0]["message"]
+            # Stage-C-Fix (Reasoning-Fallback): Reasoning-Modelle (z.B.
+            # nemotron-3-super) liefern den finalen Text manchmal im
+            # `reasoning_content`/`reasoning`-Kanal statt in `content` --
+            # OpenAI-Reasoning-Konvention, `content` bleibt dann leer/fehlt.
+            # Fallback greift NUR wenn `content` leer/fehlend ist; fuer
+            # Nicht-Reasoning-Modelle (content gefuellt) aendert sich nichts.
+            content = message.get("content") or message.get("reasoning_content") or message.get("reasoning")
+            if not content:
+                raise KeyError("content/reasoning_content/reasoning alle leer")
+        except (KeyError, IndexError, TypeError, AttributeError) as e:
             # R7-Fix: dieselbe Redaktion-vor-Kuerzung-Reihenfolge wie oben --
             # vollen Responsetext redigieren, erst danach auf 300 Zeichen kuerzen.
             raise ProviderUnavailableError(

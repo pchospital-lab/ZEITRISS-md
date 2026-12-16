@@ -65,6 +65,61 @@ def test_persona_api_real_http_boundary_sends_expected_body_and_headers():
         assert body["messages"][1]["content"] == "USR"
 
 
+def test_persona_api_reasoning_fallback_used_when_content_empty():
+    """Stage-C-Fix: Reasoning-Modelle (z.B. nemotron-3-super) liefern den
+    finalen Text manchmal im `reasoning_content`-Kanal, waehrend `content`
+    leer bleibt -- der Adapter muss dann auf `reasoning_content` zurueckfallen."""
+    with FakeHTTPServer([(200, {"choices": [{"message": {
+        "content": "", "reasoning_content": "Gedachter Reasoning-Text als finale Antwort",
+    }}], "usage": {}})]) as srv:
+        driver = PersonaApiDriver(
+            PersonaApiConfig(base_url=srv.base_url, api_key="k", model="nemotron-3-super"), "p1",
+        )
+        decision = driver.decide({"system": "s", "user": "u"})
+        assert decision.text == "Gedachter Reasoning-Text als finale Antwort"
+
+
+def test_persona_api_reasoning_fallback_also_via_reasoning_field():
+    """Alternative OpenAI-Reasoning-Konvention: `reasoning` statt
+    `reasoning_content` -- muss ebenfalls als Fallback greifen."""
+    with FakeHTTPServer([(200, {"choices": [{"message": {
+        "content": None, "reasoning": "Finaler Text ueber reasoning-Feld",
+    }}], "usage": {}})]) as srv:
+        driver = PersonaApiDriver(
+            PersonaApiConfig(base_url=srv.base_url, api_key="k", model="nemotron-3-super"), "p1",
+        )
+        decision = driver.decide({"system": "s", "user": "u"})
+        assert decision.text == "Finaler Text ueber reasoning-Feld"
+
+
+def test_persona_api_content_takes_priority_over_reasoning_when_both_present():
+    """Backward-kompatibel: ist `content` gefuellt (Nicht-Reasoning-Modell
+    oder Reasoning-Modell mit fertigem Content), aendert sich NICHTS -- der
+    Fallback darf niemals vor gefuelltem `content` greifen."""
+    with FakeHTTPServer([(200, {"choices": [{"message": {
+        "content": "Normale Antwort", "reasoning_content": "sollte ignoriert werden",
+    }}], "usage": {}})]) as srv:
+        driver = PersonaApiDriver(
+            PersonaApiConfig(base_url=srv.base_url, api_key="k", model="test-model"), "p1",
+        )
+        decision = driver.decide({"system": "s", "user": "u"})
+        assert decision.text == "Normale Antwort"
+
+
+def test_persona_api_all_text_fields_empty_raises_unavailable():
+    """Content UND beide Reasoning-Fallback-Felder leer/fehlend bleibt ein
+    Fehler (keine stille leere Antwort als Erfolg durchlassen)."""
+    with FakeHTTPServer([(200, {"choices": [{"message": {"content": ""}}], "usage": {}})]) as srv:
+        driver = PersonaApiDriver(
+            PersonaApiConfig(base_url=srv.base_url, api_key="k", model="test-model"), "p1",
+        )
+        try:
+            driver.decide({"system": "s", "user": "u"})
+            assert False, "haette ProviderUnavailableError werfen muessen (alle Textfelder leer)"
+        except ProviderUnavailableError:
+            pass
+
+
 def test_persona_api_401_maps_to_auth_error_no_fallback():
     """A02: Abo/Key-Fehler fuehrt zu Pause/Fehlerstatus, kein Fallback."""
     with FakeHTTPServer([(401, {"error": "invalid api key"})]) as srv:
