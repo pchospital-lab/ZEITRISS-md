@@ -182,8 +182,13 @@ class PersonaApiDriver:
             # nemotron-3-super) liefern den finalen Text manchmal im
             # `reasoning_content`/`reasoning`-Kanal statt in `content` --
             # OpenAI-Reasoning-Konvention, `content` bleibt dann leer/fehlt.
-            # Fallback greift NUR wenn `content` leer/fehlend ist; fuer
-            # Nicht-Reasoning-Modelle (content gefuellt) aendert sich nichts.
+            # Truthy `content` (Nicht-Reasoning-Modelle): unveraendert.
+            # Leerer/fehlender `content` MIT gefuelltem Reasoning-Feld: neuer
+            # Fallback auf `reasoning_content`/`reasoning`. Leerer/fehlender
+            # `content` OHNE jedes Reasoning-Feld: bewusster Verhaltenswechsel
+            # ggue. vorher -- der alte Code lieferte dafuer still `text=""`,
+            # hier wird das jetzt (base.py-Vertrag: kein unsicherer Leer-
+            # Turn) absichtlich zu einem lauten `ProviderUnavailableError`.
             content = message.get("content") or message.get("reasoning_content") or message.get("reasoning")
             if not content:
                 raise KeyError("content/reasoning_content/reasoning alle leer")
