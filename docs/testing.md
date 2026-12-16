@@ -112,6 +112,12 @@ Persona-Produktseite ändert. Das ist eine QA-interne Testkonfiguration
 für diesen Harness, **keine** OpenClaw-Subagentenrolle und kein
 Produktschema.
 
+Anders als der Produkt-Adapter liest `player_turn()` in
+`group-harness.py` ausschliesslich `content`; liefert Qwen bei
+knappem `max_tokens` leeren `content` oder fehlt das Feld ganz,
+entsteht ein stiller Leer-Turn bzw. ein `KeyError` statt eines
+Reasoning-Fallbacks wie auf der Produktseite.
+
 **Begriffe im Guide:**
 
 - **Smoke** — kurzer (< 60 s) CI-Test, `bash scripts/smoke.sh`
