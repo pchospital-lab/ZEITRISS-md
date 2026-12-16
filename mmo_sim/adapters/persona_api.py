@@ -23,8 +23,10 @@ from dataclasses import dataclass
 from .base import (
     ParticipantDecision,
     ProviderAuthError,
+    ProviderContentUnavailable,
     ProviderQuotaError,
     ProviderUnavailableError,
+    classify_provider_message_content,
     interpret_decision_contract,
     interpret_yes_no_decision,
     render_public_wire_text,
@@ -177,27 +179,46 @@ class PersonaApiDriver:
         latency = time.time() - t0
         self.request_count += 1
         try:
-            message = resp["choices"][0]["message"]
-            # Stage-C-Fix (Reasoning-Fallback): Reasoning-Modelle (z.B.
-            # nemotron-3-super) liefern den finalen Text manchmal im
-            # `reasoning_content`/`reasoning`-Kanal statt in `content` --
-            # OpenAI-Reasoning-Konvention, `content` bleibt dann leer/fehlt.
-            # Truthy `content` (Nicht-Reasoning-Modelle): unveraendert.
-            # Leerer/fehlender `content` MIT gefuelltem Reasoning-Feld: neuer
-            # Fallback auf `reasoning_content`/`reasoning`. Leerer/fehlender
-            # `content` OHNE jedes Reasoning-Feld: bewusster Verhaltenswechsel
-            # ggue. vorher -- der alte Code lieferte dafuer still `text=""`,
-            # hier wird das jetzt (base.py-Vertrag: kein unsicherer Leer-
-            # Turn) absichtlich zu einem lauten `ProviderUnavailableError`.
-            content = message.get("content") or message.get("reasoning_content") or message.get("reasoning")
-            if not content:
-                raise KeyError("content/reasoning_content/reasoning alle leer")
-        except (KeyError, IndexError, TypeError, AttributeError) as e:
+            choice = resp["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as e:
             # R7-Fix: dieselbe Redaktion-vor-Kuerzung-Reihenfolge wie oben --
             # vollen Responsetext redigieren, erst danach auf 300 Zeichen kuerzen.
             raise ProviderUnavailableError(
                 f"persona_api[{self.persona_key}]: unerwartete Response-Struktur: "
                 f"{_redact_secret_text(json.dumps(resp), self.config.api_key)[:300]}"
+            ) from None
+        # B (General-Nachzug 2026-12-16, gemeinsamer Content-Klassifikations-
+        # vertrag, `mmo_sim/adapters/base.py:classify_provider_message_
+        # content`): ersetzt den vorherigen stillen Fallback `content or
+        # reasoning_content or reasoning` (Stage-C-Fix, Commits `9e1dd343`/
+        # `b5e8e98c`, FF-korrigiert -- die alten Commits bleiben als Herkunft
+        # in der History). Truthy `content`: unveraendert 1:1 verwendet.
+        # Leerer/fehlender `content`: lauter, korrekt zugeordneter Fehler
+        # (Truncation bei `finish_reason=="length"`, sonst "kein verwertbarer
+        # Endinhalt") statt eines stillen Leer-/Erfolgszugs -- ein gefuelltes
+        # Reasoning-Feld wird NIE als Ersatzantwort uebernommen (rohes
+        # Reasoning != fertige Antwort).
+        try:
+            content = classify_provider_message_content(message, choice.get("finish_reason"))
+        except AttributeError:
+            raise ProviderUnavailableError(
+                f"persona_api[{self.persona_key}]: unerwartete Response-Struktur: "
+                f"{_redact_secret_text(json.dumps(resp), self.config.api_key)[:300]}"
+            ) from None
+        except ProviderContentUnavailable as cu:
+            reasoning_note = (
+                " (ein Reasoning-Feld lag vor, wird nicht als Antwort uebernommen)"
+                if cu.had_reasoning else ""
+            )
+            if cu.truncated:
+                raise ProviderUnavailableError(
+                    f"persona_api[{self.persona_key}]: Antwort abgeschnitten "
+                    f"(finish_reason=length), kein verwertbarer Endinhalt{reasoning_note}."
+                ) from None
+            raise ProviderUnavailableError(
+                f"persona_api[{self.persona_key}]: kein verwertbarer Endinhalt "
+                f"(content leer/fehlt){reasoning_note}."
             ) from None
         # I1 (MAIN-ENTSCHEIDUNG I1-Kontrollform): traegt der Aufrufer eine
         # `decision_contract`-Bindung (offer_id/participant_id, s.

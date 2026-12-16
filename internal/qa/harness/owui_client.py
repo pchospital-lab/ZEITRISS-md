@@ -20,11 +20,32 @@ liefert echte KB-Dateinamen, prompt_tokens ~56k (MP + Retrieval).
 from __future__ import annotations
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
+
+# B (General-Nachzug 2026-12-16, Werk #2 gemeinsamer Content-Klassifikations-
+# vertrag): derselbe sys.path-Vertrag wie `internal/qa/harness/persona_
+# state.py`/`agent_mp/saves.py` (harness -> qa -> internal -> Repo-Root) --
+# `owui_client.py` ist trotz seines Pfads unter `internal/qa/harness/` der
+# ECHTE Produktions-GM-Transport (`mmo_sim/adapters/gm_owui.py` laedt
+# `agent_mp/sl_client.py`, das wiederum DIESES Modul importiert); die
+# Klassifikation lebt deshalb an EINER Stelle in `mmo_sim/adapters/base.py`
+# (bereits der Fehlertyp-Vokabular-Ort fuer `persona_api.py`), statt sie
+# hier ein zweites Mal unabhaengig zu pflegen.
+_HERE = Path(__file__).resolve().parent  # internal/qa/harness
+_REPO_ROOT = _HERE.parents[2]  # harness -> qa -> internal -> Repo-Root
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from mmo_sim.adapters.base import (  # noqa: E402
+    ProviderContentUnavailable,
+    classify_provider_message_content,
+)
 
 
 class OWUIError(RuntimeError):
@@ -120,9 +141,38 @@ class OWUIChat:
         latency = time.time() - t0
 
         try:
-            content = resp["choices"][0]["message"]["content"]
+            choice = resp["choices"][0]
+            message = choice["message"]
         except (KeyError, IndexError, TypeError) as e:
             raise OWUIError(f"Unerwartete Response-Struktur: {self._redact(json.dumps(resp))[:300]}") from e
+        # B (General-Nachzug 2026-12-16, gemeinsamer Content-Klassifikations-
+        # vertrag, `mmo_sim/adapters/base.py:classify_provider_message_
+        # content`): VORHER griff dieser echte Produktions-GM-Pfad direkt auf
+        # `message["content"]` zu -- ein leerer/fehlender `content` (z.B.
+        # abgeschnittenes `finish_reason="length"` ODER ein Reasoning-Modell,
+        # das den finalen Text nur in `reasoning_content`/`reasoning` legt)
+        # schlug NICHT fehl, sondern lieferte still `""` als scheinbar
+        # erfolgreiche SL-Narration (stiller Leer-Turn). Jetzt derselbe
+        # lauernde, korrekt zugeordnete Fehler wie `persona_api.py` -- rohes
+        # Reasoning wird NIE als Ersatzantwort uebernommen.
+        try:
+            content = classify_provider_message_content(message, choice.get("finish_reason"))
+        except AttributeError as e:
+            raise OWUIError(f"Unerwartete Response-Struktur: {self._redact(json.dumps(resp))[:300]}") from e
+        except ProviderContentUnavailable as cu:
+            reasoning_note = (
+                " (ein Reasoning-Feld lag vor, wird nicht als Antwort uebernommen)"
+                if cu.had_reasoning else ""
+            )
+            if cu.truncated:
+                raise OWUIError(
+                    f"Antwort abgeschnitten (finish_reason=length), kein verwertbarer "
+                    f"Endinhalt{reasoning_note} (chat_id={self.chat_id})."
+                ) from None
+            raise OWUIError(
+                f"kein verwertbarer Endinhalt (content leer/fehlt){reasoning_note} "
+                f"(chat_id={self.chat_id})."
+            ) from None
 
         self.history.append({"role": "assistant", "content": content})
         self.last_usage = resp.get("usage") or {}

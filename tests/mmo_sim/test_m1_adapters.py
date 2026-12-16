@@ -65,31 +65,41 @@ def test_persona_api_real_http_boundary_sends_expected_body_and_headers():
         assert body["messages"][1]["content"] == "USR"
 
 
-def test_persona_api_reasoning_fallback_used_when_content_empty():
-    """Stage-C-Fix: Reasoning-Modelle (z.B. nemotron-3-super) liefern den
-    finalen Text manchmal im `reasoning_content`-Kanal, waehrend `content`
-    leer bleibt -- der Adapter muss dann auf `reasoning_content` zurueckfallen."""
+def test_persona_api_reasoning_content_never_used_as_answer_when_content_empty():
+    """B (General-Nachzug 2026-12-16, gemeinsamer Content-Klassifikations-
+    vertrag): der fruehere Stage-C-Fix-Fallback (`content or reasoning_
+    content or reasoning`, Commits `9e1dd343`/`b5e8e98c`) wurde per FF-
+    Folgecommit korrigiert -- ein gefuelltes `reasoning_content`-Feld
+    beweist KEINE fertige Erzaehler-/Spielerantwort (rohes Reasoning !=
+    fertige Antwort), also wirft der Adapter jetzt fail-closed statt den
+    Reasoning-Text als Antwort zu uebernehmen."""
     with FakeHTTPServer([(200, {"choices": [{"message": {
         "content": "", "reasoning_content": "Gedachter Reasoning-Text als finale Antwort",
     }}], "usage": {}})]) as srv:
         driver = PersonaApiDriver(
             PersonaApiConfig(base_url=srv.base_url, api_key="k", model="nemotron-3-super"), "p1",
         )
-        decision = driver.decide({"system": "s", "user": "u"})
-        assert decision.text == "Gedachter Reasoning-Text als finale Antwort"
+        try:
+            driver.decide({"system": "s", "user": "u"})
+            assert False, "haette ProviderUnavailableError werfen muessen (Reasoning != fertige Antwort)"
+        except ProviderUnavailableError as e:
+            assert "Gedachter Reasoning-Text" not in str(e), "rohes Reasoning darf nicht in die Fehlermeldung uebernommen werden."
 
 
-def test_persona_api_reasoning_fallback_also_via_reasoning_field():
-    """Alternative OpenAI-Reasoning-Konvention: `reasoning` statt
-    `reasoning_content` -- muss ebenfalls als Fallback greifen."""
+def test_persona_api_reasoning_field_variant_also_never_used_as_answer():
+    """B: alternative OpenAI-Reasoning-Konvention (`reasoning` statt
+    `reasoning_content`) -- derselbe fail-closed-Vertrag greift identisch."""
     with FakeHTTPServer([(200, {"choices": [{"message": {
         "content": None, "reasoning": "Finaler Text ueber reasoning-Feld",
     }}], "usage": {}})]) as srv:
         driver = PersonaApiDriver(
             PersonaApiConfig(base_url=srv.base_url, api_key="k", model="nemotron-3-super"), "p1",
         )
-        decision = driver.decide({"system": "s", "user": "u"})
-        assert decision.text == "Finaler Text ueber reasoning-Feld"
+        try:
+            driver.decide({"system": "s", "user": "u"})
+            assert False, "haette ProviderUnavailableError werfen muessen (Reasoning != fertige Antwort)"
+        except ProviderUnavailableError:
+            pass
 
 
 def test_persona_api_content_takes_priority_over_reasoning_when_both_present():

@@ -50,6 +50,60 @@ class ProviderQuotaPausedError(ProviderUnavailableError):
     `gm_owui.GmOwuiTransport.turn` (HTTP 402/429 bzw. `insufficient_quota`)."""
 
 
+class ProviderContentUnavailable(Exception):
+    """B (General-Nachzug 2026-12-16, Werk #2 gemeinsamer Content-
+    Klassifikationsvertrag -- Leiter-Entscheidung, da Nemotron-Live
+    503-gelatcht, kein belegter Providerkontrakt): reiner Werte-Traeger,
+    den `classify_provider_message_content` wirft, wenn `message["content"]`
+    leer/fehlt. `truncated` ist NUR True bei einem erkannten Abbruchsignal
+    (`finish_reason == "length"`); `had_reasoning` ist NUR True, wenn
+    mindestens ein `reasoning_content`/`reasoning`-Feld gefuellt war --
+    beide Felder sind reine Diagnoseflags. Rohes Reasoning wird NIEMALS als
+    Ersatzantwort zurueckgegeben (gefuelltes Reasoning beweist keine fertige
+    Erzaehler-/Spielerantwort, 01_AUFTRAG_ALTAIR.md §3) -- jeder Aufrufer
+    MUSS diese Ausnahme in seinen eigenen, lauten Fehlertyp uebersetzen, NIE
+    einen stillen Leer-/Erfolgsturn daraus machen."""
+
+    def __init__(self, *, truncated: bool, had_reasoning: bool):
+        self.truncated = truncated
+        self.had_reasoning = had_reasoning
+        super().__init__(
+            f"kein verwertbarer Endinhalt (truncated={truncated}, had_reasoning={had_reasoning})"
+        )
+
+
+def classify_provider_message_content(message: dict, finish_reason: str | None) -> str:
+    """B: gemeinsamer Content-Klassifikationsvertrag fuer OpenAI-kompatible
+    `choices[0].message`/`finish_reason`-Antworten -- GENAU EINE Pruefung
+    fuer `persona_api.PersonaApiDriver.decide` UND
+    `owui_client.OWUIChat.say` (beide lesen dieselbe Antwortform; vorher
+    zwei unabhaengige, auseinanderlaufende Implementierungen -- nur
+    `persona_api.py` hatte ueberhaupt einen Reasoning-/Leer-Guard, der
+    echte Produktions-GM-Pfad `owui_client.say` keinen).
+
+    - `message["content"]` truthy (nicht leer) -> wird 1:1 zurueckgegeben,
+      UNABHAENGIG davon, ob `reasoning_content`/`reasoning` zusaetzlich
+      gefuellt sind.
+    - `content` leer/fehlt -> wirft `ProviderContentUnavailable`
+      (`truncated=True` NUR bei `finish_reason == "length"`, dem ueblichen
+      Truncation-Signal OpenAI-kompatibler APIs). Ein gefuelltes
+      `reasoning_content`/`reasoning` wird NIE als Ersatz zurueckgegeben --
+      `had_reasoning` traegt das nur als Diagnoseflag fuer eine redigierte
+      Fehlermeldung ("ein Reasoning-Feld lag vor"), NICHT als Inhalt.
+
+    `message` muss `.get` unterstuetzen (dict-artig); ein strukturell
+    unerwarteter Typ (z.B. `None`, Liste) laesst den resultierenden
+    `AttributeError` unveraendert zum Aufrufer durch -- derselbe generelle
+    "unerwartete Response-Struktur"-Fehlerpfad, den beide Aufrufer bereits
+    fuer andere Formfehler besitzen (kein zweiter, abweichender Fehlertyp
+    nur fuer diesen Randfall)."""
+    content = message.get("content")
+    if content:
+        return content
+    had_reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
+    raise ProviderContentUnavailable(truncated=(finish_reason == "length"), had_reasoning=had_reasoning)
+
+
 # FIX5B (Review-Blocker Punkt 1, CRITIC-FIX5-REVIEW.md): die ruhige
 # Spielermeldung lebte bisher AUSSCHLIESSLICH in `driver.integrated.py`
 # (privater Lab-/Harness-Driver) -- der echte Endnutzer-Terminalpfad
