@@ -27,9 +27,23 @@ ENV_KEY_API_KEY = "ZEITRISS_LOCAL_API_KEY"
 ENV_KEY_OWUI_BASE_URL = "ZEITRISS_LOCAL_OWUI_BASE_URL"
 ENV_KEY_GM_MAX_TOKENS = "ZEITRISS_LOCAL_GM_MAX_TOKENS"
 ENV_KEY_PERSONA_MAX_TOKENS = "ZEITRISS_LOCAL_PERSONA_MAX_TOKENS"
+# A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): additive, OPTIONALE
+# Spielervertreter-Zieldfelder -- ein zweites lokales Ziel NUR fuer den
+# KI-Leader-Sitz (`mmo_sim/adapters/factories.py:default_player_driver_
+# factory`), GM UND NPC-Personas bleiben unveraendert am Hauptlokalziel
+# oben. Alle drei Pflichtfelder (BASE_URL/MODEL/API_KEY) muessen entweder
+# ALLE gesetzt sein (Player-Ziel aktiv) oder ALLE fehlen (Player-Ziel
+# ungesetzt, Leader-Sitz verhaelt sich exakt wie vor diesem Nachzug) --
+# ein nur TEILWEISE gesetztes Trio haelt sichtbar (`ProfileHold`), statt
+# ein unvollstaendiges Ziel zu erraten.
+ENV_KEY_PLAYER_BASE_URL = "ZEITRISS_LOCAL_PLAYER_BASE_URL"
+ENV_KEY_PLAYER_MODEL = "ZEITRISS_LOCAL_PLAYER_MODEL"
+ENV_KEY_PLAYER_API_KEY = "ZEITRISS_LOCAL_PLAYER_API_KEY"
+ENV_KEY_PLAYER_MAX_TOKENS = "ZEITRISS_LOCAL_PLAYER_MAX_TOKENS"
 
 DEFAULT_GM_MAX_TOKENS = 4096
 DEFAULT_PERSONA_MAX_TOKENS = 400
+DEFAULT_PLAYER_MAX_TOKENS = 400
 
 LOCAL_FIELD_KEYS = frozenset(
     {
@@ -39,8 +53,16 @@ LOCAL_FIELD_KEYS = frozenset(
         ENV_KEY_OWUI_BASE_URL,
         ENV_KEY_GM_MAX_TOKENS,
         ENV_KEY_PERSONA_MAX_TOKENS,
+        ENV_KEY_PLAYER_BASE_URL,
+        ENV_KEY_PLAYER_MODEL,
+        ENV_KEY_PLAYER_API_KEY,
+        ENV_KEY_PLAYER_MAX_TOKENS,
     }
 )
+
+# A: die drei Pflichtfelder eines Player-Ziels -- entweder alle gesetzt
+# oder alle fehlend (s. Docstring oben).
+_PLAYER_TARGET_KEYS = (ENV_KEY_PLAYER_BASE_URL, ENV_KEY_PLAYER_MODEL, ENV_KEY_PLAYER_API_KEY)
 
 _URL_RE = re.compile(r"^(https?)://([^/@\s?#]+)(/.*)?$")
 
@@ -135,6 +157,15 @@ class LocalModelProfile:
     owui_base_url: Optional[str]
     gm_max_tokens: int
     persona_max_tokens: int
+    # A (Werk #1 Zielsplit): `None` = kein Player-Ziel konfiguriert (alle
+    # vier Felder bleiben dann `None`) -- der Leader-Sitz nutzt in diesem
+    # Fall unveraendert das Hauptlokalziel oben. Gesetzt nur als vollstaendiges
+    # Quartett (player_base_url/_model/_api_key immer gemeinsam gesetzt,
+    # player_max_tokens mit Default analog gm_/persona_max_tokens).
+    player_base_url: Optional[str] = None
+    player_model: Optional[str] = None
+    player_api_key: Optional[str] = None
+    player_max_tokens: Optional[int] = None
 
 
 def is_valid_local_url(url: str) -> bool:
@@ -259,6 +290,42 @@ def resolve_local_profile(env: dict, conflicting_keys: frozenset = frozenset()) 
     if persona_max is None:
         raise ProfileHold(f"{ENV_KEY_PERSONA_MAX_TOKENS} muss positiv und endlich sein")
 
+    # A (Werk #1 Zielsplit): optionales Player-Ziel -- alle drei
+    # Pflichtfelder gesetzt ODER alle drei fehlend, s. Modul-Docstring bei
+    # `_PLAYER_TARGET_KEYS`. Ein nur TEILWEISE gesetztes Trio haelt sichtbar
+    # (kein Raten, welches der drei Felder "gemeint" war).
+    player_base_url_raw = (env.get(ENV_KEY_PLAYER_BASE_URL) or "").strip()
+    player_model_raw = (env.get(ENV_KEY_PLAYER_MODEL) or "").strip()
+    player_api_key_raw = env.get(ENV_KEY_PLAYER_API_KEY) or ""
+    _player_present = [bool(player_base_url_raw), bool(player_model_raw), bool(player_api_key_raw)]
+    if any(_player_present) and not all(_player_present):
+        raise ProfileHold(
+            "Spielervertreter-Ziel unvollstaendig -- "
+            + ", ".join(_PLAYER_TARGET_KEYS)
+            + " muessen entweder alle drei gesetzt sein oder alle drei fehlen"
+        )
+
+    player_base_url = player_model = player_api_key = None
+    player_max_tokens = None
+    if all(_player_present):
+        if not is_valid_local_url(player_base_url_raw):
+            raise ProfileHold(f"{ENV_KEY_PLAYER_BASE_URL} fehlt oder ist ungueltig")
+        if not is_valid_secret_field(player_model_raw):
+            raise ProfileHold(f"{ENV_KEY_PLAYER_MODEL} fehlt oder ist ungueltig")
+        if not is_valid_secret_field(player_api_key_raw):
+            raise ProfileHold(f"{ENV_KEY_PLAYER_API_KEY} fehlt oder ist ungueltig")
+        player_base_url = player_base_url_raw
+        player_model = player_model_raw
+        player_api_key = player_api_key_raw
+        player_max_raw = env.get(ENV_KEY_PLAYER_MAX_TOKENS)
+        player_max_tokens = (
+            DEFAULT_PLAYER_MAX_TOKENS
+            if player_max_raw in (None, "")
+            else _valid_positive_int(player_max_raw)
+        )
+        if player_max_tokens is None:
+            raise ProfileHold(f"{ENV_KEY_PLAYER_MAX_TOKENS} muss positiv und endlich sein")
+
     return LocalModelProfile(
         base_url=base_url,
         model=model,
@@ -266,6 +333,10 @@ def resolve_local_profile(env: dict, conflicting_keys: frozenset = frozenset()) 
         owui_base_url=owui_base_url,
         gm_max_tokens=gm_max,
         persona_max_tokens=persona_max,
+        player_base_url=player_base_url,
+        player_model=player_model,
+        player_api_key=player_api_key,
+        player_max_tokens=player_max_tokens,
     )
 
 

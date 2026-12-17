@@ -50,6 +50,88 @@ class ProviderQuotaPausedError(ProviderUnavailableError):
     `gm_owui.GmOwuiTransport.turn` (HTTP 402/429 bzw. `insufficient_quota`)."""
 
 
+class ProviderContentUnavailable(Exception):
+    """B (General-Nachzug 2026-12-16, Werk #2 gemeinsamer Content-
+    Klassifikationsvertrag -- Leiter-Entscheidung, da Nemotron-Live
+    503-gelatcht, kein belegter Providerkontrakt): reiner Werte-Traeger,
+    den `classify_provider_message_content` wirft, wenn `message["content"]`
+    leer/fehlt. `truncated` ist NUR True bei einem erkannten Abbruchsignal
+    (`finish_reason == "length"`); `had_reasoning` ist NUR True, wenn
+    mindestens ein `reasoning_content`/`reasoning`-Feld gefuellt war --
+    beide Felder sind reine Diagnoseflags. Rohes Reasoning wird NIEMALS als
+    Ersatzantwort zurueckgegeben (gefuelltes Reasoning beweist keine fertige
+    Erzaehler-/Spielerantwort, 01_AUFTRAG_ALTAIR.md §3) -- jeder Aufrufer
+    MUSS diese Ausnahme in seinen eigenen, lauten Fehlertyp uebersetzen, NIE
+    einen stillen Leer-/Erfolgsturn daraus machen."""
+
+    def __init__(self, *, truncated: bool, had_reasoning: bool):
+        self.truncated = truncated
+        self.had_reasoning = had_reasoning
+        super().__init__(
+            f"kein verwertbarer Endinhalt (truncated={truncated}, had_reasoning={had_reasoning})"
+        )
+
+
+class ProviderMessageStructureError(Exception):
+    """B1-Nachzug (General-PR-Nachzug 2026-12-17, Werk B1 verwendbare
+    Endantwort): reiner Werte-Traeger, den `classify_provider_message_
+    content` wirft, wenn `message["content"]` wahrheitswertig, aber kein
+    `str` ist (z.B. ein `dict`/`list`-Body eines formfalschen Providers --
+    kein verwertbarer Textinhalt, aber auch kein leerer/fehlender Content).
+    Jeder Aufrufer MUSS dies auf denselben "unerwartete Response-Struktur"-
+    Fehlertyp abbilden, den er bereits fuer andere Formfehler (fehlende
+    `choices`/`message`) besitzt -- kein roher `AttributeError` bis in die
+    Decision-/Narrationsschicht, kein stiller Erfolg, kein dict/list-Eintrag
+    in der Verlaufshistorie."""
+
+    def __init__(self, content: object):
+        self.content = content
+        super().__init__(f"content hat unerwarteten Typ {type(content).__name__!r} (kein str)")
+
+
+def classify_provider_message_content(message: dict, finish_reason: str | None) -> str:
+    """B1-Nachzug (General-PR-Nachzug 2026-12-17, Werk B1): gemeinsamer
+    Content-Klassifikationsvertrag fuer OpenAI-kompatible `choices[0].
+    message`/`finish_reason`-Antworten -- GENAU EINE Pruefung fuer
+    `persona_api.PersonaApiDriver.decide` UND `owui_client.OWUIChat.say`
+    (beide lesen dieselbe Antwortform).
+
+    Akzeptierter Endinhalt = ein `str` MIT mindestens einem Nicht-
+    Whitespace-Zeichen UND `finish_reason != "length"`. Ein gueltiger
+    String wird byteidentisch 1:1 zurueckgegeben (kein Trimmen/Umschreiben),
+    UNABHAENGIG davon, ob `reasoning_content`/`reasoning` zusaetzlich
+    gefuellt sind.
+
+    Jede andere Form ist ein benannter Fehler, NIE ein stiller Erfolg:
+
+    - `content` ist wahrheitswertig, aber KEIN `str` (z.B. `dict`/`list`) ->
+      wirft `ProviderMessageStructureError` -- ein Providerformfehler, kein
+      Textvertrag.
+    - `content` ist ein `str`, aber nur Whitespace (oder leer/fehlend) ODER
+      ein inhaltlich gueltiger `str` mit `finish_reason == "length"`
+      (Teiltext, aber abgeschnitten) -> wirft `ProviderContentUnavailable`
+      (`truncated=True` NUR bei `finish_reason == "length"`, dem ueblichen
+      Truncation-Signal OpenAI-kompatibler APIs). Ein gefuelltes
+      `reasoning_content`/`reasoning` wird NIE als Ersatz zurueckgegeben --
+      `had_reasoning` traegt das nur als Diagnoseflag fuer eine redigierte
+      Fehlermeldung ("ein Reasoning-Feld lag vor"), NICHT als Inhalt.
+
+    `message` muss `.get` unterstuetzen (dict-artig); ein strukturell
+    unerwarteter Typ (z.B. `None`, Liste) laesst den resultierenden
+    `AttributeError` unveraendert zum Aufrufer durch -- derselbe generelle
+    "unerwartete Response-Struktur"-Fehlerpfad, den beide Aufrufer bereits
+    fuer andere Formfehler besitzen (kein zweiter, abweichender Fehlertyp
+    nur fuer diesen Randfall)."""
+    content = message.get("content")
+    if content is not None and not isinstance(content, str):
+        raise ProviderMessageStructureError(content)
+    text = content if isinstance(content, str) else None
+    if text is not None and text.strip() and finish_reason != "length":
+        return text
+    had_reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
+    raise ProviderContentUnavailable(truncated=(finish_reason == "length"), had_reasoning=had_reasoning)
+
+
 # FIX5B (Review-Blocker Punkt 1, CRITIC-FIX5-REVIEW.md): die ruhige
 # Spielermeldung lebte bisher AUSSCHLIESSLICH in `driver.integrated.py`
 # (privater Lab-/Harness-Driver) -- der echte Endnutzer-Terminalpfad

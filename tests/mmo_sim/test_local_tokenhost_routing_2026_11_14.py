@@ -1002,6 +1002,158 @@ class LocalTokenhostRoutingTests(unittest.TestCase):
         self.assertNotIn(FAKE_OWUI_KEY, message, "formfalsche Antwort: OWUI-Key darf nicht uebernommen werden.")
         self.assertIn("Unerwartete Response-Struktur", message)
 
+    # ─── B/C (General-Nachzug 2026-12-16, ERGAENZT B1-Nachzug 2026-12-17) ───
+    # gemeinsamer Content-Klassifikationsvertrag `mmo_sim/adapters/base.py:
+    # classify_provider_message_content`: beide ECHTEN Pfade (persona_api.
+    # PersonaApiDriver, der tatsaechliche Spielervertreter-Treiber;
+    # GmOwuiTransport/SLSession/OWUIChat, der tatsaechliche Produkt-GM-
+    # Transport) treffen GENAU dieselbe Pruefung. Faelle: Inhalt vorhanden,
+    # ABER `finish_reason=length` (B1-Nachzug: JETZT ein benannter Fehler,
+    # Teiltext wird NICHT uebernommen -- `content` gewinnt NICHT mehr
+    # bedingungslos); leer+finish_reason=length (Truncation); leer ohne
+    # Reasoning; leer MIT Reasoning (wird NIE als Antwort uebernommen).
+
+    def test_persona_api_driver_nonempty_content_with_finish_reason_length_is_now_rejected(self):
+        """B1-Nachzug (General-PR-Nachzug 2026-12-17, 01_NACHZUG_ALTAIR.md
+        §B1): ERSETZT die alte Annahme `..._truthy_content_wins_even_with_
+        finish_reason_length` -- ein nichtleerer `content` MIT
+        `finish_reason=length` ist jetzt ein benannter Fehler (Teiltext bei
+        erkanntem Abbruch ist KEIN verwertbarer Endinhalt), kein stiller
+        Teilerfolg mehr."""
+        config = PersonaApiConfig(base_url=FAKE_LOCAL_BASE, api_key=FAKE_LOCAL_TOKEN, model=FAKE_LOCAL_MODEL)
+        driver = PersonaApiDriver(config, "persona_b_truthy")
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": "Vollstaendiger Zug."}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        message = str(ctx.exception)
+        self.assertIn("Antwort abgeschnitten", message)
+        self.assertIn("finish_reason=length", message)
+        self.assertNotIn("Vollstaendiger Zug.", message, "der verworfene Teiltext darf nicht in die Fehlermeldung durchsickern.")
+
+    def test_persona_api_driver_empty_content_finish_reason_length_raises_truncation_error(self):
+        """C (Werk #3, Qwen-Leercontent-/KeyError-Fall bei knappem max_tokens,
+        im wirklich benutzten Spielerpfad): leerer `content` MIT
+        `finish_reason=length` -- weder unbehandelter `KeyError` noch
+        stiller erfolgreicher Spielerzug, sondern ein lauter, korrekt
+        zugeordneter Truncation-Fehler aus Werk B."""
+        config = PersonaApiConfig(base_url=FAKE_LOCAL_BASE, api_key=FAKE_LOCAL_TOKEN, model=FAKE_LOCAL_MODEL, max_tokens=8)
+        driver = PersonaApiDriver(config, "persona_b_truncated")
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 8},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        message = str(ctx.exception)
+        self.assertIn("length", message)
+        self.assertIn("persona_b_truncated", message)
+
+    def test_persona_api_driver_empty_content_no_reasoning_raises_no_usable_content_error(self):
+        config = PersonaApiConfig(base_url=FAKE_LOCAL_BASE, api_key=FAKE_LOCAL_TOKEN, model=FAKE_LOCAL_MODEL)
+        driver = PersonaApiDriver(config, "persona_b_empty")
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 0},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("kein verwertbarer Endinhalt", str(ctx.exception))
+
+    def test_persona_api_driver_empty_content_with_reasoning_never_used_as_answer(self):
+        """B: ein gefuelltes `reasoning_content`-Feld beweist KEINE fertige
+        Spielerantwort -- die Konstruktion wirft weiterhin, das rohe
+        Reasoning erreicht NIE `decision.text`/einen Save-/Erzaehlerinhalt."""
+        config = PersonaApiConfig(base_url=FAKE_LOCAL_BASE, api_key=FAKE_LOCAL_TOKEN, model=FAKE_LOCAL_MODEL)
+        driver = PersonaApiDriver(config, "persona_b_reasoning")
+        script = _UrlopenScript([(200, {
+            "choices": [{
+                "message": {"content": "", "reasoning_content": "Ich ueberlege, was die Figur als naechstes tut..."},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 40},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        message = str(ctx.exception)
+        self.assertNotIn("Ich ueberlege", message, "rohes Reasoning darf nicht als Antwortinhalt uebernommen werden.")
+        self.assertIn("Reasoning-Feld lag vor", message)
+
+    def test_gm_owui_transport_nonempty_content_with_finish_reason_length_is_now_rejected(self):
+        """B1-Nachzug: ERSETZT die alte Annahme `..._truthy_content_wins_
+        even_with_finish_reason_length` fuer den echten Produktions-GM-Pfad
+        -- derselbe benannte Fehler wie bei `PersonaApiDriver`, kein stiller
+        Teilerfolg bei abgeschnittener SL-Antwort."""
+        run_dir = self._tmp_dir("gm-b-truthy-run")
+        os.environ["OPENWEBUI_URL"] = FAKE_OWUI_URL
+        os.environ["OPENWEBUI_API_KEY"] = FAKE_OWUI_KEY
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": "SL-Antwort trotz length."}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            transport = GmOwuiTransport(
+                _SL_CLIENT_PY, run_dir, table_id="tisch-b-truthy",
+                sl_model=FAKE_PRESET_ID, kb_id=FAKE_KB_ID, is_dollar_billed=False,
+            )
+            with self.assertRaises(Exception) as ctx:
+                transport.turn(1, "Text")
+        message = str(ctx.exception)
+        self.assertIn("Antwort abgeschnitten", message)
+        self.assertNotIn("SL-Antwort trotz length.", message, "der verworfene Teiltext darf nicht in die Fehlermeldung durchsickern.")
+
+    def test_gm_owui_transport_empty_content_finish_reason_length_raises_no_silent_empty_narration(self):
+        """B: der ECHTE Produktions-GM-Pfad (vorher: stiller Leer-Turn bei
+        leerem `content`) wirft jetzt denselben Truncation-Fehler wie die
+        Persona-Seite -- KEIN stiller leerer SL-Text im Save-/Transkriptfluss."""
+        run_dir = self._tmp_dir("gm-b-truncated-run")
+        os.environ["OPENWEBUI_URL"] = FAKE_OWUI_URL
+        os.environ["OPENWEBUI_API_KEY"] = FAKE_OWUI_KEY
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 16},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            transport = GmOwuiTransport(
+                _SL_CLIENT_PY, run_dir, table_id="tisch-b-truncated",
+                sl_model=FAKE_PRESET_ID, kb_id=FAKE_KB_ID,
+                transport_max_retries=1, is_dollar_billed=False,
+            )
+            with self.assertRaises(Exception) as ctx:
+                transport.turn(1, "Text")
+        message = str(ctx.exception)
+        self.assertIn("length", message)
+        self.assertNotIn("SL-Antwort", message, "kein erfundener Erfolgstext im Fehlerpfad.")
+
+    def test_gm_owui_transport_empty_content_with_reasoning_never_used_as_narration(self):
+        run_dir = self._tmp_dir("gm-b-reasoning-run")
+        os.environ["OPENWEBUI_URL"] = FAKE_OWUI_URL
+        os.environ["OPENWEBUI_API_KEY"] = FAKE_OWUI_KEY
+        script = _UrlopenScript([(200, {
+            "choices": [{
+                "message": {"content": "", "reasoning": "Interne Ueberlegung der SL, nicht die finale Erzaehlung."},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 40},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            transport = GmOwuiTransport(
+                _SL_CLIENT_PY, run_dir, table_id="tisch-b-gm-reasoning",
+                sl_model=FAKE_PRESET_ID, kb_id=FAKE_KB_ID,
+                transport_max_retries=1, is_dollar_billed=False,
+            )
+            with self.assertRaises(Exception) as ctx:
+                transport.turn(1, "Text")
+        message = str(ctx.exception)
+        self.assertNotIn("Interne Ueberlegung", message, "rohes Reasoning darf nicht als SL-Narration uebernommen werden.")
+        self.assertIn("Reasoning-Feld lag vor", message)
+
     def test_gm_owui_transport_truncates_long_echo_at_owui_sub_layer_before_redaction(self):
         """O1-D.D3/D4-Nachzug: "an 300/400-Zeichengrenzen, auch bereits im
         OWUI-Unterbau gekuerzt" -- Defense-in-Depth unabhaengig von

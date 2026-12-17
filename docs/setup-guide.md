@@ -982,6 +982,69 @@ später ohne Neueingabe). Start-Grenzwerte: 4096 Output-Tokens für GM,
 400 für Personas (`ZEITRISS_LOCAL_GM_MAX_TOKENS`/`_PERSONA_MAX_TOKENS`) —
 bewusst konservative Startwerte, keine Zusage über Antwortqualität.
 
+**Antwortvertrag fuer `content` (GM + Personas, Nachzug 2026-12-17
+praezisiert):** gilt derselbe geteilte Vertrag fuer BEIDE Pfade
+(`persona_api.py` UND den echten Produktions-GM-Pfad `owui_client.py`).
+Verwendbarer Endinhalt ist AUSSCHLIESSLICH ein `str` MIT mindestens einem
+Nicht-Whitespace-Zeichen UND `finish_reason != "length"`:
+
+- Ist `content` ein solcher gueltiger String, wird er byteidentisch
+  unveraendert verwendet — unabhaengig davon, ob zusaetzlich
+  `reasoning_content`/`reasoning` gefuellt sind (kein Trimmen/Umschreiben).
+- Ist `content` ein nichtleerer String, ABER die Antwort wurde
+  abgeschnitten (`finish_reason="length"`), wird ebenfalls ein lauter
+  Truncation-Fehler ausgeloest — der Teiltext wird NICHT uebernommen
+  (kein stiller Teilerfolg; vor diesem Nachzug gewann vorhandener Inhalt
+  noch unabhaengig vom Abbruchsignal).
+- Ist `content` leer, nur Whitespace oder fehlt ganz (auch wenn
+  `reasoning_content`/`reasoning` gefuellt sind), wird ein lauter
+  `ProviderUnavailableError` ausgeloest (Truncation-Variante nur bei
+  `finish_reason="length"`). Ein gefuelltes Reasoning-Feld wird NICHT
+  still als Antwort uebernommen — rohes Reasoning ist keine fertige
+  Erzaehler-/Spielerantwort.
+- Ist `content` wahrheitswertig, aber KEIN `str` (z. B. `dict`/`list` bei
+  einem formfalschen Provider), wird derselbe "unerwartete Response-
+  Struktur"-Fehler ausgeloest, den beide Pfade bereits fuer andere
+  Formfehler besitzen — kein stiller Erfolg mit einem dict/list-Inhalt.
+
+Die Produkt-Env-Oberfläche bleibt dabei unverändert (siehe die Felder
+oben: `ZEITRISS_MODEL_PROVIDER`, `ZEITRISS_LOCAL_BASE_URL`,
+`ZEITRISS_LOCAL_MODEL`, `ZEITRISS_LOCAL_API_KEY`,
+`ZEITRISS_LOCAL_OWUI_BASE_URL`, `ZEITRISS_LOCAL_GM_MAX_TOKENS`,
+`ZEITRISS_LOCAL_PERSONA_MAX_TOKENS`).
+
+**Offene Grenze:** Ob ein konkretes Nemotron-Deployment die finale
+Antwort tatsaechlich (auch) in `reasoning_content` legt, statt in
+`content`, ist ohne Live-Zugang unbelegt (das Gateway war zum Zeitpunkt
+dieser Korrektur gesperrt). Ein spaeterer, verifizierter Opt-in ("nutze
+Reasoning als Antwort, wenn konkret belegt") waere separat beauftragte
+Folgearbeit — aktuell gilt der obige fail-closed-Vertrag ausnahmslos.
+
+### Optionales Player-Ziel fuer den internen Spielervertreter
+
+Zusaetzlich zum Hauptlokalziel oben (bedient GM + alle Personas seriell)
+kann der **interne Spielervertreter** (der KI-Leader-Sitz, falls als
+Persona statt als Mensch gefuehrt) optional ein EIGENES zweites lokales
+Ziel nutzen — z. B. ein anderes Modell/einen anderen Server als GM/NPC-
+Personas. Vier zusaetzliche, rein manuell in `~/.openwebui_env` zu
+setzende Felder (noch keine Launcher-Menuefuehrung):
+
+```
+ZEITRISS_LOCAL_PLAYER_BASE_URL=http://<host>:<port>/v1
+ZEITRISS_LOCAL_PLAYER_MODEL=<served-model-id>
+ZEITRISS_LOCAL_PLAYER_API_KEY=<eigener-lokaler-token>
+ZEITRISS_LOCAL_PLAYER_MAX_TOKENS=400   # optional, Default 400
+```
+
+**UNGESETZT** (keines der drei Pflichtfelder vorhanden): Verhalten
+unveraendert — der Spielervertreter nutzt wie bisher das Hauptlokalziel.
+**GESETZT** (alle drei Pflichtfelder vorhanden): NUR der Spielervertreter-
+Sitz wechselt auf dieses Ziel; GM und alle NPC-Personas bleiben
+unveraendert am Hauptlokalziel. Die drei Pflichtfelder muessen gemeinsam
+gesetzt sein oder gemeinsam fehlen — ein nur teilweise gesetztes Trio haelt
+sichtbar (kein Raten, welches Feld gemeint war). Dieselbe Validierung
+(URL-/Secret-/Steuerzeichenpruefung) wie beim Hauptziel gilt unveraendert.
+
 ### Lokal-GPU-Variante (Ollama, ungetestet)
 
 > ⚠️ **Nicht kalibriert, DIY-Terrain.** Wir testen und optimieren

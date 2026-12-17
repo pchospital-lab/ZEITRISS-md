@@ -490,7 +490,21 @@ class SectionRuntime:
             record = controller.collect_decision(pk, ctx)
         except Exception as exc:
             if request_id is not None:
-                request_ledger.finish_error(self.lobby.run_dir, request_id, error=exc, seconds=time.monotonic() - t0)
+                # B2-Nachzug (General-PR-Nachzug 2026-12-17, Werk B2): ein
+                # benannter Fehler (persona_api/owui) traegt die tatsaechlich
+                # empfangene Usage optional als `.usage`-Attribut (gesetzt
+                # fuer den Content-Klassifikationsfehlerpfad, s.
+                # `adapters/persona_api.py`/`internal/qa/harness/owui_
+                # client.py`) -- reicht sie unveraendert an `finish_error`
+                # weiter, damit bekannte Nutzung auch im abgeschlossenen
+                # Fehlerdatensatz erhalten bleibt, statt verloren zu gehen.
+                # Bestehende Ausnahmen ohne dieses Attribut verhalten sich
+                # unveraendert (Default `None`).
+                exc_usage = getattr(exc, "usage", None)
+                request_ledger.finish_error(
+                    self.lobby.run_dir, request_id, error=exc, seconds=time.monotonic() - t0,
+                    usage=exc_usage,
+                )
             raise
         if request_id is not None:
             usage = (record.decision.meta or {}).get("usage")
@@ -1112,7 +1126,20 @@ class SectionRuntime:
                 origin_raw_input=origin_raw_input,
             )
         except Exception as exc:
-            request_ledger.finish_error(self.lobby.run_dir, request_id, error=exc, seconds=time.monotonic() - t0)
+            # B2-Nachzug (General-PR-Nachzug 2026-12-17, Rework-Runde 1):
+            # derselbe symmetrische Vertrag wie `_admitted_decision` oben --
+            # dies ist der echte GM/OWUI-Pfad (`store.submit_to_sl` ->
+            # `gm_transport.turn` -> `OWUIChat.say`, s. `internal/qa/
+            # harness/owui_client.py`), dessen benannter Content-
+            # Klassifikationsfehler die tatsaechlich empfangene Usage
+            # optional als `.usage`-Attribut traegt. Bestehende Ausnahmen
+            # ohne dieses Attribut verhalten sich unveraendert (Default
+            # `None`).
+            exc_usage = getattr(exc, "usage", None)
+            request_ledger.finish_error(
+                self.lobby.run_dir, request_id, error=exc, seconds=time.monotonic() - t0,
+                usage=exc_usage,
+            )
             raise
         # A9/D4 (WEGKARTE §8, Plan-Critic A9): echte/synthetische USD aus
         # `result["usage"]` (GM-Transport-Vertrag) fliesst als Audit-Beleg in

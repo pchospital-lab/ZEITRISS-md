@@ -181,6 +181,12 @@ else:
 FAKE_BASE_URL = "http://127.0.0.1:18001/v1"
 FAKE_MODEL = "nemotron-3-super"
 FAKE_TOKEN = "test-local-token-not-secret"  # noqa: S105 -- erkennbar unecht, s. 04
+# A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): zweites, erkennbar
+# unechtes Fake-Ziel fuer den Spielervertreter (Qwen-Fake), getrennt vom
+# obigen Hauptlokalziel (Nemotron-Fake) -- derselbe Port-Platzhalterstil.
+FAKE_PLAYER_BASE_URL = "http://127.0.0.1:18002/v1"
+FAKE_PLAYER_MODEL = "qwen-3-local-fake"
+FAKE_PLAYER_TOKEN = "test-player-token-not-secret"  # noqa: S105 -- erkennbar unecht, s. 04
 
 
 def _utcnow_iso() -> str:
@@ -606,6 +612,114 @@ class LocalTokenhostProfileTests(unittest.TestCase):
         # Steuerzeichen (hier \x01) im Pfadanteil muessen ebenfalls halten.
         _expect_hold({lmp.ENV_KEY_BASE_URL: "http://127.0.0.1:1/v1/\tpath"}, "Tab in der URL")
         _expect_hold({lmp.ENV_KEY_BASE_URL: "http://127.0.0.1:1/v1/\x01path"}, "sonstiges Steuerzeichen (\\x01) in der URL")
+
+    # ─── A (General-Nachzug 2026-12-16, Werk #1 Zielsplit): optionales ───
+    # Spielervertreter-Ziel -- additiv, alle drei Pflichtfelder gemeinsam
+    # gesetzt oder alle drei fehlend (s. `local_model_profile.py`-
+    # Docstrings bei `_PLAYER_TARGET_KEYS`).
+
+    def test_resolve_local_profile_player_target_unset_stays_none_byte_identical_to_before(self):
+        """UNGESETZT = Verhalten unveraendert: alle vier `player_*`-Felder
+        bleiben `None`, das Hauptlokalziel (GM/NPC-Personas) ist davon
+        unberuehrt -- derselbe `LocalModelProfile` wie vor diesem Nachzug."""
+        env = {
+            lmp.ENV_KEY_PROVIDER: "local",
+            lmp.ENV_KEY_BASE_URL: FAKE_BASE_URL,
+            lmp.ENV_KEY_MODEL: FAKE_MODEL,
+            lmp.ENV_KEY_API_KEY: FAKE_TOKEN,
+        }
+        profile = lmp.resolve_local_profile(env)
+        self.assertIsNone(profile.player_base_url)
+        self.assertIsNone(profile.player_model)
+        self.assertIsNone(profile.player_api_key)
+        self.assertIsNone(profile.player_max_tokens)
+        # Hauptlokalziel (Nemotron) bleibt unveraendert das Werk-#1-Ziel.
+        self.assertEqual(profile.base_url, FAKE_BASE_URL)
+        self.assertEqual(profile.model, FAKE_MODEL)
+
+    def test_resolve_local_profile_player_target_full_quartet_resolved_separately(self):
+        """GESETZT: Player-Ziel (Qwen-Fake) loest GETRENNT vom Hauptlokalziel
+        (Nemotron-Fake) auf -- unterschiedliche Base-URL/Modell/Key, eigener
+        Default fuer `player_max_tokens`."""
+        env = {
+            lmp.ENV_KEY_PROVIDER: "local",
+            lmp.ENV_KEY_BASE_URL: FAKE_BASE_URL,
+            lmp.ENV_KEY_MODEL: FAKE_MODEL,
+            lmp.ENV_KEY_API_KEY: FAKE_TOKEN,
+            lmp.ENV_KEY_PLAYER_BASE_URL: FAKE_PLAYER_BASE_URL,
+            lmp.ENV_KEY_PLAYER_MODEL: FAKE_PLAYER_MODEL,
+            lmp.ENV_KEY_PLAYER_API_KEY: FAKE_PLAYER_TOKEN,
+        }
+        profile = lmp.resolve_local_profile(env)
+        self.assertEqual(profile.player_base_url, FAKE_PLAYER_BASE_URL)
+        self.assertEqual(profile.player_model, FAKE_PLAYER_MODEL)
+        self.assertEqual(profile.player_api_key, FAKE_PLAYER_TOKEN)
+        self.assertEqual(profile.player_max_tokens, lmp.DEFAULT_PLAYER_MAX_TOKENS)
+        self.assertNotEqual(profile.player_base_url, profile.base_url, "Player- und Hauptziel bleiben getrennt.")
+        self.assertNotEqual(profile.player_model, profile.model, "Player- und Hauptmodell bleiben getrennt.")
+
+    def test_resolve_local_profile_player_target_custom_max_tokens(self):
+        env = {
+            lmp.ENV_KEY_PROVIDER: "local",
+            lmp.ENV_KEY_BASE_URL: FAKE_BASE_URL,
+            lmp.ENV_KEY_MODEL: FAKE_MODEL,
+            lmp.ENV_KEY_API_KEY: FAKE_TOKEN,
+            lmp.ENV_KEY_PLAYER_BASE_URL: FAKE_PLAYER_BASE_URL,
+            lmp.ENV_KEY_PLAYER_MODEL: FAKE_PLAYER_MODEL,
+            lmp.ENV_KEY_PLAYER_API_KEY: FAKE_PLAYER_TOKEN,
+            lmp.ENV_KEY_PLAYER_MAX_TOKENS: "250",
+        }
+        profile = lmp.resolve_local_profile(env)
+        self.assertEqual(profile.player_max_tokens, 250)
+
+    def test_resolve_local_profile_player_target_partial_trio_holds_not_guesses(self):
+        """TEILWEISE gesetzt (hier: nur Base-URL) -- haelt sichtbar
+        (`ProfileHold`), rated NICHT, welches der drei Felder gemeint war.
+        Deckt alle drei moeglichen Einzelfelder einzeln ab."""
+        base = {
+            lmp.ENV_KEY_PROVIDER: "local",
+            lmp.ENV_KEY_BASE_URL: FAKE_BASE_URL,
+            lmp.ENV_KEY_MODEL: FAKE_MODEL,
+            lmp.ENV_KEY_API_KEY: FAKE_TOKEN,
+        }
+        partials = [
+            {lmp.ENV_KEY_PLAYER_BASE_URL: FAKE_PLAYER_BASE_URL},
+            {lmp.ENV_KEY_PLAYER_MODEL: FAKE_PLAYER_MODEL},
+            {lmp.ENV_KEY_PLAYER_API_KEY: FAKE_PLAYER_TOKEN},
+            {lmp.ENV_KEY_PLAYER_BASE_URL: FAKE_PLAYER_BASE_URL, lmp.ENV_KEY_PLAYER_MODEL: FAKE_PLAYER_MODEL},
+        ]
+        for overrides in partials:
+            env = dict(base)
+            env.update(overrides)
+            with self.assertRaises(lmp.ProfileHold, msg=f"Teilmenge {sorted(overrides)} haette halten muessen"):
+                lmp.resolve_local_profile(env)
+
+    def test_resolve_local_profile_player_target_negative_cases_hold(self):
+        """Dieselbe Validierung (URL-/Secret-/Steuerzeichenpruefung) wie das
+        Hauptziel oben -- Werk A verlangt EXAKT dieselben Helfer, keine
+        laxere Zweitpruefung fuer das Player-Ziel."""
+        base = {
+            lmp.ENV_KEY_PROVIDER: "local",
+            lmp.ENV_KEY_BASE_URL: FAKE_BASE_URL,
+            lmp.ENV_KEY_MODEL: FAKE_MODEL,
+            lmp.ENV_KEY_API_KEY: FAKE_TOKEN,
+            lmp.ENV_KEY_PLAYER_BASE_URL: FAKE_PLAYER_BASE_URL,
+            lmp.ENV_KEY_PLAYER_MODEL: FAKE_PLAYER_MODEL,
+            lmp.ENV_KEY_PLAYER_API_KEY: FAKE_PLAYER_TOKEN,
+        }
+
+        def _expect_hold(overrides: dict, note: str):
+            env = dict(base)
+            env.update(overrides)
+            with self.assertRaises(lmp.ProfileHold, msg=note):
+                lmp.resolve_local_profile(env)
+
+        _expect_hold({lmp.ENV_KEY_PLAYER_BASE_URL: "ftp://127.0.0.1:1/v1"}, "Player: falsches Schema")
+        _expect_hold({lmp.ENV_KEY_PLAYER_BASE_URL: "http://user:pw@127.0.0.1:1/v1"}, "Player: eingebettetes Credential")
+        _expect_hold({lmp.ENV_KEY_PLAYER_MODEL: "a\r\nb"}, "Player: CRLF im Modell")
+        _expect_hold({lmp.ENV_KEY_PLAYER_API_KEY: "tok\x00en"}, "Player: NUL im Token")
+        _expect_hold({lmp.ENV_KEY_PLAYER_MAX_TOKENS: "0"}, "Player: Limit 0")
+        _expect_hold({lmp.ENV_KEY_PLAYER_MAX_TOKENS: "-5"}, "Player: Limit negativ")
 
     def test_negative_messages_never_contain_secret_value(self):
         env = {
