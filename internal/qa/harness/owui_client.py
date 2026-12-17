@@ -168,7 +168,13 @@ class OWUIChat:
             # B2-Nachzug (Rework-Runde 3): symmetrisch zum ProviderContent
             # Unavailable-Zweig unten -- die bekannte Usage haengt auch hier
             # am Fehler, statt verloren zu gehen.
-            err = OWUIError(f"Unerwartete Response-Struktur: {self._redact(json.dumps(resp))[:300]}")
+            # P1-Nachzug (General-PR-Nachzug-20261217-r2): dieser Zweig baut
+            # ANDERS als der generische Strukturfehlerzweig oben (der
+            # weiterhin den vollen redigierten Response-Body einbettet,
+            # unveraendert) seinen EIGENEN, body-freien Fehler -- `e` traegt
+            # bereits nur `type(content).__name__` (kein Response-/
+            # Reasoningtext).
+            err = OWUIError(f"Unerwartete Response-Struktur: {e}")
             err.usage = resp.get("usage") or None
             raise err from e
         except ProviderContentUnavailable as cu:

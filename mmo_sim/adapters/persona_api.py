@@ -215,18 +215,23 @@ class PersonaApiDriver:
             content = classify_provider_message_content(message, choice.get("finish_reason"))
         except AttributeError:
             raise _unexpected_structure_error(self.persona_key, resp, self.config.api_key) from None
-        except ProviderMessageStructureError:
+        except ProviderMessageStructureError as e:
             # B1-Nachzug (General-PR-Nachzug 2026-12-17): wahrheitswertiger,
             # aber nicht-str `content` (dict/list) ist derselbe Formfehler
             # wie eine fehlende `choices`/`message`-Struktur -- kein roher
             # AttributeError, kein stiller dict/list-Erfolg.
             # B2-Nachzug (Rework-Runde 3): symmetrisch zum ProviderContent
             # Unavailable-Zweig unten -- die bekannte Usage haengt auch hier
-            # am Fehler, statt verloren zu gehen. NUR an dieser Call-Site
-            # gesetzt, der Helfer `_unexpected_structure_error` selbst bleibt
-            # unveraendert (wird auch von den vorbestehenden Formfehler-
-            # Pfaden oben/unten genutzt, die byte-unveraendert bleiben).
-            err = _unexpected_structure_error(self.persona_key, resp, self.config.api_key)
+            # am Fehler, statt verloren zu gehen.
+            # P1-Nachzug (General-PR-Nachzug-20261217-r2): dieser Zweig baut
+            # ANDERS als die vorbestehenden Formfehlerpfade (die weiterhin
+            # `_unexpected_structure_error` mit dem vollen `resp`-Body nutzen,
+            # unveraendert) seinen EIGENEN, body-freien Fehler -- `e` traegt
+            # bereits nur `type(content).__name__` (kein Response-/
+            # Reasoningtext), s. `ProviderMessageStructureError.__init__`.
+            err = ProviderUnavailableError(
+                f"persona_api[{self.persona_key}]: unerwartete Response-Struktur: {e}"
+            )
             err.usage = resp.get("usage") or None
             raise err from None
         except ProviderContentUnavailable as cu:

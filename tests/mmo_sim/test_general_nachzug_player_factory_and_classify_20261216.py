@@ -305,6 +305,31 @@ class PersonaApiDriverContentContractTests(unittest.TestCase):
                 driver.decide({"system": "s", "user": "u"})
         self.assertIn("unerwartete Response-Struktur", str(ctx.exception))
 
+    def test_dict_content_structure_error_does_not_leak_body_or_reasoning(self):
+        """P1-Nachzug (General-PR-Nachzug-20261217-r2): der ProviderMessage
+        StructureError-Zweig darf WEDER den dict-Content NOCH ein Reasoning-
+        Feld in die Fehlermeldung uebernehmen -- nur der Typname (`dict`)
+        als Diagnose ist erlaubt; Fehlertyp/`err.usage` bleiben erhalten."""
+        driver = self._driver()
+        payload = {
+            "choices": [{
+                "message": {
+                    "content": {"leak_marker": "SENTINEL_BODY_DO_NOT_LEAK_7Z"},
+                    "reasoning": "SENTINEL_REASONING_DO_NOT_LEAK_7Z",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        err = ctx.exception
+        self.assertNotIn("SENTINEL_BODY_DO_NOT_LEAK_7Z", str(err))
+        self.assertNotIn("SENTINEL_REASONING_DO_NOT_LEAK_7Z", str(err))
+        self.assertIn("dict", str(err))
+        self.assertEqual(getattr(err, "usage", "MISSING"), {"prompt_tokens": 12, "completion_tokens": 8})
+
     def test_reasoning_only_is_named_error_with_diagnostic_note(self):
         driver = self._driver()
         payload = {
@@ -388,6 +413,35 @@ class OWUIChatContentContractTests(unittest.TestCase):
                 chat.say("Nutzertext")
         self.assertIn("Unerwartete Response-Struktur", str(ctx.exception))
         self.assertFalse(any(m.get("role") == "assistant" for m in chat.history))
+
+    def test_dict_content_structure_error_does_not_leak_body_or_reasoning(self):
+        """P1-Nachzug (General-PR-Nachzug-20261217-r2): der ProviderMessage
+        StructureError-Zweig darf WEDER den dict-Content NOCH ein Reasoning-
+        Feld in Fehlermeldung ODER `self.history` uebernehmen -- nur der
+        Typname (`dict`) als Diagnose ist erlaubt; `err.usage` bleibt erhalten."""
+        chat = self._chat()
+        payload = {
+            "choices": [{
+                "message": {
+                    "content": {"leak_marker": "SENTINEL_BODY_DO_NOT_LEAK_7Z"},
+                    "reasoning": "SENTINEL_REASONING_DO_NOT_LEAK_7Z",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        err = ctx.exception
+        self.assertNotIn("SENTINEL_BODY_DO_NOT_LEAK_7Z", str(err))
+        self.assertNotIn("SENTINEL_REASONING_DO_NOT_LEAK_7Z", str(err))
+        self.assertIn("dict", str(err))
+        self.assertFalse(any(
+            "SENTINEL_BODY_DO_NOT_LEAK_7Z" in str(m) or "SENTINEL_REASONING_DO_NOT_LEAK_7Z" in str(m)
+            for m in chat.history
+        ))
+        self.assertEqual(getattr(err, "usage", "MISSING"), {"prompt_tokens": 12, "completion_tokens": 8})
 
     def test_reasoning_only_is_named_error_with_diagnostic_note(self):
         chat = self._chat()

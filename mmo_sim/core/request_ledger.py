@@ -1057,7 +1057,18 @@ def finish_error(
         return
     data["state"] = "error"
     data["error"] = str(error)[:500]
-    if usage is not None:
+    # P2-Nachzug (General-PR-Nachzug-20261217-r2): `usage` kommt von einem
+    # Providerfehlerzweig (persona_api/owui), der sie ungeprueft aus einer
+    # formfalschen Response uebernimmt (s. `err.usage = resp.get("usage")`).
+    # `_CONTROL_FIELD_TYPES` verlangt fuer ein PRAESENTES `usage`-Feld ein
+    # `dict` (`allow_none=True` deckt nur das ABWESENDE/bewusste `None`
+    # ab) -- eine String-/List-Usage wuerde `_classify_or_raise` beim
+    # naechsten `load_request()`/`open_requests()`-Lesen dieses Datensatzes
+    # in `IndeterminateRequestRecordError` laufen lassen (kontrollierte
+    # Sperre statt lesbarem Fehlerdatensatz). Nicht-Dict bleibt deshalb
+    # unpersistiert = unbekannt; ein gueltiges Dict (z.B. 12/8-Token-Usage)
+    # bleibt unveraendert erhalten.
+    if isinstance(usage, dict):
         data["usage"] = usage
     data["settled_ts"] = time.time()
     _write_request(run_dir, request_id, data)

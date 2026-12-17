@@ -495,6 +495,87 @@ class WerkB2UsagePreservedOnErrorTests(unittest.TestCase):
         self.assertIn("unerwartete Response-Struktur", str(ctx.exception))
         self.assertEqual(ctx.exception.usage, {"prompt_tokens": 12, "completion_tokens": 8})
 
+    def test_malformed_string_usage_from_provider_is_not_persisted_and_record_stays_readable(self):
+        """P2-Nachzug (General-PR-Nachzug-20261217-r2): ein formfalscher
+        Provider liefert eine String-`usage` statt eines Dicts (z.B. am
+        abgeschnittenen `finish_reason=length`-Fehlerzweig, s. `err.usage =
+        resp.get("usage") or None` in `persona_api.py`). VOR dem Fix haette
+        `finish_error` das Feld roh persistiert (`if usage is not None:
+        data["usage"]=usage`) -- ein anschliessender `load_request()`-
+        Readback waere an `_classify_or_raise`s `_CONTROL_FIELD_TYPES`-
+        Pruefung (`"usage"` muss `dict` sein, wenn praesent) mit
+        `IndeterminateRequestRecordError` gescheitert. NACH dem Fix
+        (`isinstance(usage, dict)`) bleibt die String-Usage unpersistiert =
+        unbekannt, der Record bleibt ein sauberer, lesbarer Fehlerdatensatz."""
+        player_config = PersonaApiConfig(
+            base_url=FAKE_PLAYER_BASE, api_key=FAKE_PLAYER_TOKEN, model=FAKE_PLAYER_MODEL,
+            max_tokens=8, is_dollar_billed=True,
+        )
+        player_driver = PersonaApiDriver(player_config, "leader_pk")
+        runtime, controller = self._make_runtime(drivers={
+            "leader_pk": player_driver, "vanguard": ScriptedDriver([]),
+        })
+        runtime._turn_idx = 1
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": "not-a-dict-usage-string",
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError):
+                runtime._admitted_decision(
+                    "persona_decision", controller, "leader_pk", {"system": "s", "user": "u"},
+                )
+        matches = self._matches()
+        self.assertEqual(len(matches), 1)
+        request_id = matches[0]["id"]
+        # Readback ueber den ECHTEN `load_request`-Pfad -- vor dem Fix haette
+        # dies `IndeterminateRequestRecordError` geworfen (String statt dict
+        # im persistierten `usage`-Feld).
+        rec = request_ledger.load_request(self.run_dir, request_id)
+        self.assertEqual(rec["state"], "accounted")
+        self.assertIsNone(rec.get("result_text"))
+        self.assertIsNone(rec.get("usage"), "formfalsche Usage bleibt unbekannt statt persistiert.")
+        self.assertIn("length", rec.get("error", ""))
+
+    def test_list_usage_from_provider_is_not_persisted_and_record_stays_readable(self):
+        """Dieselbe Formfehlerklasse, andere Nicht-Dict-Variante (`list`
+        statt `str`) -- derselbe Schutz."""
+        player_config = PersonaApiConfig(
+            base_url=FAKE_PLAYER_BASE, api_key=FAKE_PLAYER_TOKEN, model=FAKE_PLAYER_MODEL,
+            max_tokens=8, is_dollar_billed=True,
+        )
+        player_driver = PersonaApiDriver(player_config, "leader_pk")
+        runtime, controller = self._make_runtime(drivers={
+            "leader_pk": player_driver, "vanguard": ScriptedDriver([]),
+        })
+        runtime._turn_idx = 1
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": ["not", "a", "dict"],
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(ProviderUnavailableError):
+                runtime._admitted_decision(
+                    "persona_decision", controller, "leader_pk", {"system": "s", "user": "u"},
+                )
+        matches = self._matches()
+        self.assertEqual(len(matches), 1)
+        request_id = matches[0]["id"]
+        rec = request_ledger.load_request(self.run_dir, request_id)
+        self.assertEqual(rec["state"], "accounted")
+        self.assertIsNone(rec.get("result_text"))
+        self.assertIsNone(rec.get("usage"), "formfalsche Usage bleibt unbekannt statt persistiert.")
+
+    def test_valid_dict_usage_still_preserved_through_real_persona_path_readback(self):
+        """Regression/Erhalt: eine gueltige 12/8-Dict-Usage bleibt durch
+        `load_request` sichtbar -- derselbe Pfad wie oben, NUR mit gueltigem
+        Dict statt String/List."""
+        rec_direct = self._run_empty_length_case(dollar_billed=True)
+        request_id = rec_direct["id"]
+        rec = request_ledger.load_request(self.run_dir, request_id)
+        self.assertEqual(rec["state"], "accounted")
+        self.assertEqual(rec["usage"], {"prompt_tokens": 12, "completion_tokens": 8})
+
     def test_no_double_counting_single_record_and_single_add_seconds_call(self):
         """Keine Doppelbuchung: genau EIN Ledgereintrag UND `add_seconds`
         genau EINMAL aufgerufen (kein zweiter Nachtrag durch eine der
@@ -647,6 +728,69 @@ class WerkB2GmSubmitUsagePreservedOnErrorTests(unittest.TestCase):
             "bekannte Usage des fehlgeschlagenen GM-Turns bleibt im Fehlerledger erhalten.",
         )
         print(f"[REWORK-2-GM-SUBMIT-USAGE-OUTCOME] usage={rec.get('usage')!r}")
+
+    def test_real_gm_submit_path_malformed_string_usage_is_not_persisted_and_record_stays_readable(self):
+        """P2-Nachzug (General-PR-Nachzug-20261217-r2): derselbe Schutz ueber
+        den ECHTEN Produktions-GM-Pfad (`SectionRuntime.submit()` ->
+        `GmOwuiTransport`-> `sl_client`-> `OWUIChat.say`) -- ein formfalscher
+        Provider liefert eine String-`usage`; `finish_error` darf sie NICHT
+        persistieren, der anschliessende `load_request()`-Readback muss
+        lesbar bleiben (state accounted, result_text None, KEINE Usage)."""
+        transport = GmOwuiTransport(
+            _GM_SL_CLIENT_PY, self.gm_run_dir, table_id=self.table.table_id,
+            sl_model=FAKE_GM_PRESET_ID, kb_id=FAKE_GM_KB_ID, is_dollar_billed=True,
+        )
+        runtime, controller = self._make_runtime(transport)
+        runtime._turn_idx = 1
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": "not-a-dict-usage-string",
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(Exception) as ctx:
+                runtime.submit(
+                    controller, "leader_pk", "Wire-Text.", "2026-12-17T12:00:00", reserved_usd=0.25,
+                )
+        self.assertIn("Antwort abgeschnitten", str(ctx.exception))
+        matches = self._gm_matches()
+        self.assertEqual(len(matches), 1)
+        request_id = matches[0]["id"]
+        # Readback ueber den ECHTEN `load_request`-Pfad -- vor dem Fix haette
+        # dies `IndeterminateRequestRecordError` geworfen.
+        rec = request_ledger.load_request(self.run_dir, request_id)
+        self.assertEqual(rec["state"], "accounted")
+        self.assertIsNone(rec.get("result_text"), "kein erfundener Erfolgstext.")
+        self.assertIsNone(rec.get("usage"), "formfalsche Usage bleibt unbekannt statt persistiert.")
+        self.assertIn("length", rec.get("error", ""))
+        self.assertFalse(rec.get("usd_reconciled", False), "kein synthetischer $-Wert ueber finish_error.")
+        self.assertEqual(rec["reserved_usd"], 0.25, "Reservierung bleibt unangetastet (Case 05, kein Refund).")
+
+    def test_real_gm_submit_path_valid_dict_usage_still_preserved_through_readback(self):
+        """Regression/Erhalt am GM-Pfad: 12/8-Dict-Usage bleibt im Readback
+        erhalten -- derselbe Pfad wie `test_real_gm_submit_path_empty_
+        length_usage_outcome` oben, zusaetzlich ueber `load_request`
+        verifiziert."""
+        transport = GmOwuiTransport(
+            _GM_SL_CLIENT_PY, self.gm_run_dir, table_id=self.table.table_id,
+            sl_model=FAKE_GM_PRESET_ID, kb_id=FAKE_GM_KB_ID, is_dollar_billed=True,
+        )
+        runtime, controller = self._make_runtime(transport)
+        runtime._turn_idx = 1
+        script = _UrlopenScript([(200, {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        })])
+        with mock.patch("urllib.request.urlopen", script):
+            with self.assertRaises(Exception):
+                runtime.submit(
+                    controller, "leader_pk", "Wire-Text.", "2026-12-17T12:00:00", reserved_usd=0.25,
+                )
+        matches = self._gm_matches()
+        self.assertEqual(len(matches), 1)
+        request_id = matches[0]["id"]
+        rec = request_ledger.load_request(self.run_dir, request_id)
+        self.assertEqual(rec["state"], "accounted")
+        self.assertEqual(rec["usage"], {"prompt_tokens": 12, "completion_tokens": 8})
 
     def test_real_gm_submit_path_no_double_counting(self):
         with mock.patch(
