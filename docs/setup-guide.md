@@ -982,21 +982,30 @@ später ohne Neueingabe). Start-Grenzwerte: 4096 Output-Tokens für GM,
 400 für Personas (`ZEITRISS_LOCAL_GM_MAX_TOKENS`/`_PERSONA_MAX_TOKENS`) —
 bewusst konservative Startwerte, keine Zusage über Antwortqualität.
 
-**Antwortvertrag bei leerem `content` (GM + Personas):** Liefert das
-lokale Modell (z. B. ein Reasoning-Modell wie Nemotron) den finalen Text
-nicht in `content`, gilt derselbe geteilte Vertrag fuer BEIDE Pfade
-(`persona_api.py` UND den echten Produktions-GM-Pfad `owui_client.py`):
+**Antwortvertrag fuer `content` (GM + Personas, Nachzug 2026-12-17
+praezisiert):** gilt derselbe geteilte Vertrag fuer BEIDE Pfade
+(`persona_api.py` UND den echten Produktions-GM-Pfad `owui_client.py`).
+Verwendbarer Endinhalt ist AUSSCHLIESSLICH ein `str` MIT mindestens einem
+Nicht-Whitespace-Zeichen UND `finish_reason != "length"`:
 
-- Ist `content` gefuellt, wird er unveraendert verwendet — unabhaengig
-  davon, ob zusaetzlich `reasoning_content`/`reasoning` gefuellt sind.
-- Ist `content` leer/fehlt UND die Antwort wurde abgeschnitten
-  (`finish_reason="length"`), wird ein lauter Truncation-Fehler
-  ausgeloest — kein stiller Leer-Turn bei erschoepftem Ausgabelimit.
-- Ist `content` leer/fehlt sonst (auch wenn `reasoning_content`/
-  `reasoning` gefuellt sind), wird ein lauter `ProviderUnavailableError`
-  ausgeloest. Ein gefuelltes Reasoning-Feld wird NICHT still als Antwort
-  uebernommen — rohes Reasoning ist keine fertige Erzaehler-/
-  Spielerantwort.
+- Ist `content` ein solcher gueltiger String, wird er byteidentisch
+  unveraendert verwendet — unabhaengig davon, ob zusaetzlich
+  `reasoning_content`/`reasoning` gefuellt sind (kein Trimmen/Umschreiben).
+- Ist `content` ein nichtleerer String, ABER die Antwort wurde
+  abgeschnitten (`finish_reason="length"`), wird ebenfalls ein lauter
+  Truncation-Fehler ausgeloest — der Teiltext wird NICHT uebernommen
+  (kein stiller Teilerfolg; vor diesem Nachzug gewann vorhandener Inhalt
+  noch unabhaengig vom Abbruchsignal).
+- Ist `content` leer, nur Whitespace oder fehlt ganz (auch wenn
+  `reasoning_content`/`reasoning` gefuellt sind), wird ein lauter
+  `ProviderUnavailableError` ausgeloest (Truncation-Variante nur bei
+  `finish_reason="length"`). Ein gefuelltes Reasoning-Feld wird NICHT
+  still als Antwort uebernommen — rohes Reasoning ist keine fertige
+  Erzaehler-/Spielerantwort.
+- Ist `content` wahrheitswertig, aber KEIN `str` (z. B. `dict`/`list` bei
+  einem formfalschen Provider), wird derselbe "unerwartete Response-
+  Struktur"-Fehler ausgeloest, den beide Pfade bereits fuer andere
+  Formfehler besitzen — kein stiller Erfolg mit einem dict/list-Inhalt.
 
 Die Produkt-Env-Oberfläche bleibt dabei unverändert (siehe die Felder
 oben: `ZEITRISS_MODEL_PROVIDER`, `ZEITRISS_LOCAL_BASE_URL`,

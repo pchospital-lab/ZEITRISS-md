@@ -72,19 +72,44 @@ class ProviderContentUnavailable(Exception):
         )
 
 
-def classify_provider_message_content(message: dict, finish_reason: str | None) -> str:
-    """B: gemeinsamer Content-Klassifikationsvertrag fuer OpenAI-kompatible
-    `choices[0].message`/`finish_reason`-Antworten -- GENAU EINE Pruefung
-    fuer `persona_api.PersonaApiDriver.decide` UND
-    `owui_client.OWUIChat.say` (beide lesen dieselbe Antwortform; vorher
-    zwei unabhaengige, auseinanderlaufende Implementierungen -- nur
-    `persona_api.py` hatte ueberhaupt einen Reasoning-/Leer-Guard, der
-    echte Produktions-GM-Pfad `owui_client.say` keinen).
+class ProviderMessageStructureError(Exception):
+    """B1-Nachzug (General-PR-Nachzug 2026-12-17, Werk B1 verwendbare
+    Endantwort): reiner Werte-Traeger, den `classify_provider_message_
+    content` wirft, wenn `message["content"]` wahrheitswertig, aber kein
+    `str` ist (z.B. ein `dict`/`list`-Body eines formfalschen Providers --
+    kein verwertbarer Textinhalt, aber auch kein leerer/fehlender Content).
+    Jeder Aufrufer MUSS dies auf denselben "unerwartete Response-Struktur"-
+    Fehlertyp abbilden, den er bereits fuer andere Formfehler (fehlende
+    `choices`/`message`) besitzt -- kein roher `AttributeError` bis in die
+    Decision-/Narrationsschicht, kein stiller Erfolg, kein dict/list-Eintrag
+    in der Verlaufshistorie."""
 
-    - `message["content"]` truthy (nicht leer) -> wird 1:1 zurueckgegeben,
-      UNABHAENGIG davon, ob `reasoning_content`/`reasoning` zusaetzlich
-      gefuellt sind.
-    - `content` leer/fehlt -> wirft `ProviderContentUnavailable`
+    def __init__(self, content: object):
+        self.content = content
+        super().__init__(f"content hat unerwarteten Typ {type(content).__name__!r} (kein str)")
+
+
+def classify_provider_message_content(message: dict, finish_reason: str | None) -> str:
+    """B1-Nachzug (General-PR-Nachzug 2026-12-17, Werk B1): gemeinsamer
+    Content-Klassifikationsvertrag fuer OpenAI-kompatible `choices[0].
+    message`/`finish_reason`-Antworten -- GENAU EINE Pruefung fuer
+    `persona_api.PersonaApiDriver.decide` UND `owui_client.OWUIChat.say`
+    (beide lesen dieselbe Antwortform).
+
+    Akzeptierter Endinhalt = ein `str` MIT mindestens einem Nicht-
+    Whitespace-Zeichen UND `finish_reason != "length"`. Ein gueltiger
+    String wird byteidentisch 1:1 zurueckgegeben (kein Trimmen/Umschreiben),
+    UNABHAENGIG davon, ob `reasoning_content`/`reasoning` zusaetzlich
+    gefuellt sind.
+
+    Jede andere Form ist ein benannter Fehler, NIE ein stiller Erfolg:
+
+    - `content` ist wahrheitswertig, aber KEIN `str` (z.B. `dict`/`list`) ->
+      wirft `ProviderMessageStructureError` -- ein Providerformfehler, kein
+      Textvertrag.
+    - `content` ist ein `str`, aber nur Whitespace (oder leer/fehlend) ODER
+      ein inhaltlich gueltiger `str` mit `finish_reason == "length"`
+      (Teiltext, aber abgeschnitten) -> wirft `ProviderContentUnavailable`
       (`truncated=True` NUR bei `finish_reason == "length"`, dem ueblichen
       Truncation-Signal OpenAI-kompatibler APIs). Ein gefuelltes
       `reasoning_content`/`reasoning` wird NIE als Ersatz zurueckgegeben --
@@ -98,8 +123,11 @@ def classify_provider_message_content(message: dict, finish_reason: str | None) 
     fuer andere Formfehler besitzen (kein zweiter, abweichender Fehlertyp
     nur fuer diesen Randfall)."""
     content = message.get("content")
-    if content:
-        return content
+    if content is not None and not isinstance(content, str):
+        raise ProviderMessageStructureError(content)
+    text = content if isinstance(content, str) else None
+    if text is not None and text.strip() and finish_reason != "length":
+        return text
     had_reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
     raise ProviderContentUnavailable(truncated=(finish_reason == "length"), had_reasoning=had_reasoning)
 

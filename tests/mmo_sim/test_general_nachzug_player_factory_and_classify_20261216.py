@@ -37,30 +37,114 @@ if str(_REPO_ROOT) not in sys.path:
 
 from mmo_sim.adapters.base import (  # noqa: E402
     ProviderContentUnavailable,
+    ProviderMessageStructureError,
+    ProviderUnavailableError,
     classify_provider_message_content,
 )
 from mmo_sim.adapters import factories as factories_mod  # noqa: E402
-from mmo_sim.adapters.persona_api import PersonaApiDriver  # noqa: E402
+from mmo_sim.adapters.persona_api import PersonaApiConfig, PersonaApiDriver  # noqa: E402
 
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 import setup as setup_mod  # noqa: E402
 
+# B1-Nachzug (General-PR-Nachzug 2026-12-17): `owui_client.py` liegt unter
+# `internal/qa/harness/` OHNE `__init__.py` (kein Paket) -- identisches
+# Muster zu `scripts/setup.py` oben: Verzeichnis an sys.path, dann als
+# Top-Level-Modul importieren (owui_client.py insertiert `_REPO_ROOT`
+# bereits selbst fuer seinen eigenen `mmo_sim.adapters.base`-Import).
+_HARNESS_DIR = _REPO_ROOT / "internal" / "qa" / "harness"
+if str(_HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(_HARNESS_DIR))
+import owui_client  # noqa: E402
+from owui_client import OWUIChat, OWUIError  # noqa: E402
+
+import json as _json  # noqa: E402
+
+
+class _FakeHttpResponse:
+    """Minimaler `urllib.request.urlopen`-Ersatz: liefert EINEN vorbereiteten
+    JSON-Body, egal welcher Request kommt (reicht fuer die Ein-Request-Tests
+    hier; kein echtes Netz, kein Retry-/Backoff-Pfad beruehrt)."""
+
+    def __init__(self, payload: dict):
+        self._body = _json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _fake_urlopen(payload: dict):
+    def _call(req, timeout=None, context=None):  # noqa: ARG001 -- Signatur muss passen
+        return _FakeHttpResponse(payload)
+
+    return _call
+
 
 class ClassifyProviderMessageContentTests(unittest.TestCase):
     """B: reine Funktionspruefung, kein HTTP/Adapter noetig."""
 
-    def test_truthy_content_wins_regardless_of_finish_reason(self):
+    def test_good_stop_valid_content_returned_unchanged(self):
+        """B1-Nachzug (General-PR-Nachzug 2026-12-17): gueltiger str OHNE
+        `finish_reason=length` bleibt unveraendert -- ERSETZT die alte
+        Annahme `test_truthy_content_wins_regardless_of_finish_reason`, die
+        `finish_reason=length` noch MIT Teiltext akzeptierte (jetzt B1-
+        Fehlerfall, s. `test_nonempty_content_with_finish_reason_length_is_
+        now_rejected` unten)."""
         self.assertEqual(
-            classify_provider_message_content({"content": "Text."}, "length"), "Text.",
+            classify_provider_message_content({"content": "Text."}, "stop"), "Text.",
         )
+        self.assertEqual(
+            classify_provider_message_content({"content": "Text."}, None), "Text.",
+        )
+
+    def test_good_stop_with_reasoning_present_content_unchanged(self):
+        """Zusaetzliches `reasoning_content` aendert den akzeptierten String
+        nicht -- bleibt unveraendert gueltig."""
         self.assertEqual(
             classify_provider_message_content(
                 {"content": "Text.", "reasoning_content": "irrelevant"}, None,
             ),
             "Text.",
         )
+
+    def test_nonempty_content_with_finish_reason_length_is_now_rejected(self):
+        """B1-Nachzug (01_NACHZUG_ALTAIR.md §B1): ein nichtleerer Teiltext MIT
+        `finish_reason=length` ist jetzt ein benannter Fehler, kein
+        Teilerfolg -- der Teiltext wird NICHT uebernommen."""
+        with self.assertRaises(ProviderContentUnavailable) as ctx:
+            classify_provider_message_content(
+                {"content": "Er oeffnet die Tuer und sieht"}, "length",
+            )
+        self.assertTrue(ctx.exception.truncated)
+
+    def test_whitespace_only_content_is_rejected_as_no_usable_content(self):
+        """B1-Nachzug: ein reiner Whitespace-String ist kein verwertbarer
+        Endinhalt (Alt-Bug: war truthy, wurde deshalb vorher unveraendert
+        zurueckgegeben) -- `truncated=False`, da `finish_reason != \"length\"`."""
+        with self.assertRaises(ProviderContentUnavailable) as ctx:
+            classify_provider_message_content({"content": "  \n\t"}, "stop")
+        self.assertFalse(ctx.exception.truncated)
+        self.assertFalse(ctx.exception.had_reasoning)
+
+    def test_dict_content_raises_message_structure_error(self):
+        """B1-Nachzug: wahrheitswertiger, aber nicht-str `content` (`dict`)
+        -> `ProviderMessageStructureError`, kein stiller dict-Erfolg."""
+        with self.assertRaises(ProviderMessageStructureError):
+            classify_provider_message_content(
+                {"content": {"text": "kein Textvertrag"}}, "stop",
+            )
+
+    def test_list_content_raises_message_structure_error(self):
+        with self.assertRaises(ProviderMessageStructureError):
+            classify_provider_message_content({"content": ["kein Textvertrag"]}, "stop")
 
     def test_empty_content_finish_reason_length_is_truncated(self):
         with self.assertRaises(ProviderContentUnavailable) as ctx:
@@ -150,6 +234,182 @@ class DefaultPlayerDriverFactoryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 factory("leader_pk")
         self.assertIn("widerspruechliche Testbedingung", str(ctx.exception))
+
+
+class PersonaApiDriverContentContractTests(unittest.TestCase):
+    """B1-Nachzug: derselbe Antwortvertrag ueber den ECHTEN Aufruferpfad
+    `PersonaApiDriver.decide` -- simulierter Transport (`urllib.request.
+    urlopen` gepatcht), kein Netz."""
+
+    def _driver(self) -> PersonaApiDriver:
+        config = PersonaApiConfig(
+            base_url="http://127.0.0.1:18099/v1", api_key="test-fixture-token-not-secret",
+            model="fixture-model", max_tokens=64,
+        )
+        return PersonaApiDriver(config, "fixture-persona")
+
+    def test_good_stop_content_returned_unchanged(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": "Vollstaendige Antwort."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            decision = driver.decide({"system": "s", "user": "u"})
+        self.assertEqual(decision.text, "Vollstaendige Antwort.")
+
+    def test_good_stop_with_reasoning_present_content_unchanged(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{
+                "message": {"content": "Vollstaendige Antwort.", "reasoning_content": "denkt nach..."},
+                "finish_reason": None,
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            decision = driver.decide({"system": "s", "user": "u"})
+        self.assertEqual(decision.text, "Vollstaendige Antwort.")
+
+    def test_nonempty_length_is_named_error_no_partial_turn(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": "Er oeffnet die Tuer und sieht"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("Antwort abgeschnitten", str(ctx.exception))
+        self.assertIn("finish_reason=length", str(ctx.exception))
+
+    def test_whitespace_only_content_is_named_error(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": "  \n\t"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("kein verwertbarer Endinhalt", str(ctx.exception))
+
+    def test_dict_content_is_unexpected_structure_error_not_raw_attribute_error(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": {"text": "kein Textvertrag"}}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("unerwartete Response-Struktur", str(ctx.exception))
+
+    def test_reasoning_only_is_named_error_with_diagnostic_note(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": "", "reasoning": "denkt nach..."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("ein Reasoning-Feld lag vor", str(ctx.exception))
+
+    def test_empty_length_is_named_truncated_error(self):
+        driver = self._driver()
+        payload = {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(ProviderUnavailableError) as ctx:
+                driver.decide({"system": "s", "user": "u"})
+        self.assertIn("Antwort abgeschnitten", str(ctx.exception))
+
+
+class OWUIChatContentContractTests(unittest.TestCase):
+    """B1-Nachzug: derselbe Antwortvertrag ueber den ECHTEN Aufruferpfad
+    `OWUIChat.say` (echter Produktions-GM-Pfad) -- simulierter Transport,
+    kein Netz."""
+
+    def _chat(self) -> OWUIChat:
+        return owui_client.OWUIChat(
+            base_url="http://127.0.0.1:18011", api_key="test-fixture-owui-token-not-secret",
+            model="fixture-owui-model",
+        )
+
+    def test_good_stop_content_returned_unchanged_and_appended_to_history(self):
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": "Vollstaendige Antwort."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            result = chat.say("Nutzertext")
+        self.assertEqual(result["content"], "Vollstaendige Antwort.")
+        self.assertEqual(chat.history[-1], {"role": "assistant", "content": "Vollstaendige Antwort."})
+
+    def test_nonempty_length_is_named_error_no_partial_turn_no_history_entry(self):
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": "Er oeffnet die Tuer und sieht"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        self.assertIn("Antwort abgeschnitten", str(ctx.exception))
+        self.assertFalse(any(m.get("role") == "assistant" for m in chat.history))
+
+    def test_whitespace_only_content_is_named_error(self):
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": "  \n\t"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        self.assertIn("kein verwertbarer Endinhalt", str(ctx.exception))
+
+    def test_dict_content_is_unexpected_structure_error_no_history_entry(self):
+        """Alt-Bug (RESPONSE-REPRO.json dict_content/OWUIChat.say): ein dict-
+        `content` wurde bisher als scheinbar erfolgreiche Antwort direkt in
+        `self.history` geschrieben -- jetzt ein benannter Fehler, KEIN
+        dict-Eintrag in der Verlaufshistorie."""
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": {"text": "kein Textvertrag"}}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        self.assertIn("Unerwartete Response-Struktur", str(ctx.exception))
+        self.assertFalse(any(m.get("role") == "assistant" for m in chat.history))
+
+    def test_reasoning_only_is_named_error_with_diagnostic_note(self):
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": "", "reasoning_content": "denkt nach..."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        self.assertIn("ein Reasoning-Feld lag vor", str(ctx.exception))
+
+    def test_empty_length_is_named_truncated_error(self):
+        chat = self._chat()
+        payload = {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+        }
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(payload)):
+            with self.assertRaises(OWUIError) as ctx:
+                chat.say("Nutzertext")
+        self.assertIn("Antwort abgeschnitten", str(ctx.exception))
 
 
 if __name__ == "__main__":

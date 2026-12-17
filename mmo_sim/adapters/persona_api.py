@@ -24,6 +24,7 @@ from .base import (
     ParticipantDecision,
     ProviderAuthError,
     ProviderContentUnavailable,
+    ProviderMessageStructureError,
     ProviderQuotaError,
     ProviderUnavailableError,
     classify_provider_message_content,
@@ -46,6 +47,20 @@ def _redact_secret_text(text: str, *secrets: str | None) -> str:
         if secret:
             redacted = redacted.replace(secret, "[REDACTED]")
     return re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", redacted)
+
+
+def _unexpected_structure_error(persona_key: str, resp: dict, api_key: str | None) -> ProviderUnavailableError:
+    """B1-Nachzug (General-PR-Nachzug 2026-12-17): EINE Stelle fuer den
+    bereits bestehenden "unerwartete Response-Struktur"-Fehlertext (vorher
+    zweifach dupliziert zwischen dem `(KeyError, IndexError, TypeError)`-
+    und dem `AttributeError`-Fang unten) -- derselbe Wortlaut/dieselbe
+    Redaktion fuer jeden Formfehlerpfad, jetzt auch fuer
+    `ProviderMessageStructureError` (wahrheitswertiger, aber nicht-str
+    `content`)."""
+    return ProviderUnavailableError(
+        f"persona_api[{persona_key}]: unerwartete Response-Struktur: "
+        f"{_redact_secret_text(json.dumps(resp), api_key)[:300]}"
+    )
 
 
 def _validate_persona_max_tokens(value: object) -> int:
@@ -184,10 +199,7 @@ class PersonaApiDriver:
         except (KeyError, IndexError, TypeError) as e:
             # R7-Fix: dieselbe Redaktion-vor-Kuerzung-Reihenfolge wie oben --
             # vollen Responsetext redigieren, erst danach auf 300 Zeichen kuerzen.
-            raise ProviderUnavailableError(
-                f"persona_api[{self.persona_key}]: unerwartete Response-Struktur: "
-                f"{_redact_secret_text(json.dumps(resp), self.config.api_key)[:300]}"
-            ) from None
+            raise _unexpected_structure_error(self.persona_key, resp, self.config.api_key) from None
         # B (General-Nachzug 2026-12-16, gemeinsamer Content-Klassifikations-
         # vertrag, `mmo_sim/adapters/base.py:classify_provider_message_
         # content`): ersetzt den vorherigen stillen Fallback `content or
@@ -202,24 +214,44 @@ class PersonaApiDriver:
         try:
             content = classify_provider_message_content(message, choice.get("finish_reason"))
         except AttributeError:
-            raise ProviderUnavailableError(
-                f"persona_api[{self.persona_key}]: unerwartete Response-Struktur: "
-                f"{_redact_secret_text(json.dumps(resp), self.config.api_key)[:300]}"
-            ) from None
+            raise _unexpected_structure_error(self.persona_key, resp, self.config.api_key) from None
+        except ProviderMessageStructureError:
+            # B1-Nachzug (General-PR-Nachzug 2026-12-17): wahrheitswertiger,
+            # aber nicht-str `content` (dict/list) ist derselbe Formfehler
+            # wie eine fehlende `choices`/`message`-Struktur -- kein roher
+            # AttributeError, kein stiller dict/list-Erfolg.
+            # B2-Nachzug (Rework-Runde 3): symmetrisch zum ProviderContent
+            # Unavailable-Zweig unten -- die bekannte Usage haengt auch hier
+            # am Fehler, statt verloren zu gehen. NUR an dieser Call-Site
+            # gesetzt, der Helfer `_unexpected_structure_error` selbst bleibt
+            # unveraendert (wird auch von den vorbestehenden Formfehler-
+            # Pfaden oben/unten genutzt, die byte-unveraendert bleiben).
+            err = _unexpected_structure_error(self.persona_key, resp, self.config.api_key)
+            err.usage = resp.get("usage") or None
+            raise err from None
         except ProviderContentUnavailable as cu:
             reasoning_note = (
                 " (ein Reasoning-Feld lag vor, wird nicht als Antwort uebernommen)"
                 if cu.had_reasoning else ""
             )
+            # B2-Nachzug (General-PR-Nachzug 2026-12-17, Werk B2): die
+            # tatsaechlich empfangene Usage haengt am Fehler, damit sie bis
+            # in `request_ledger.finish_error` erhalten bleibt (s.
+            # `core/runtime.py:_admitted_decision`) statt beim Fehlerpfad
+            # verloren zu gehen.
+            usage = resp.get("usage") or None
             if cu.truncated:
-                raise ProviderUnavailableError(
+                err = ProviderUnavailableError(
                     f"persona_api[{self.persona_key}]: Antwort abgeschnitten "
                     f"(finish_reason=length), kein verwertbarer Endinhalt{reasoning_note}."
-                ) from None
-            raise ProviderUnavailableError(
-                f"persona_api[{self.persona_key}]: kein verwertbarer Endinhalt "
-                f"(content leer/fehlt){reasoning_note}."
-            ) from None
+                )
+            else:
+                err = ProviderUnavailableError(
+                    f"persona_api[{self.persona_key}]: kein verwertbarer Endinhalt "
+                    f"(content leer/fehlt){reasoning_note}."
+                )
+            err.usage = usage
+            raise err from None
         # I1 (MAIN-ENTSCHEIDUNG I1-Kontrollform): traegt der Aufrufer eine
         # `decision_contract`-Bindung (offer_id/participant_id, s.
         # `ui/tui.py` invite_ctx/lead_invite_ctx) im Kontext, ist DIES eine

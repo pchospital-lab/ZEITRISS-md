@@ -44,6 +44,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from mmo_sim.adapters.base import (  # noqa: E402
     ProviderContentUnavailable,
+    ProviderMessageStructureError,
     classify_provider_message_content,
 )
 
@@ -159,20 +160,38 @@ class OWUIChat:
             content = classify_provider_message_content(message, choice.get("finish_reason"))
         except AttributeError as e:
             raise OWUIError(f"Unerwartete Response-Struktur: {self._redact(json.dumps(resp))[:300]}") from e
+        except ProviderMessageStructureError as e:
+            # B1-Nachzug (General-PR-Nachzug 2026-12-17): wahrheitswertiger,
+            # aber nicht-str `content` (dict/list) ist derselbe Formfehler
+            # wie eine fehlende `choices`/`message`-Struktur -- kein stiller
+            # dict/list-Eintrag in `self.history`.
+            # B2-Nachzug (Rework-Runde 3): symmetrisch zum ProviderContent
+            # Unavailable-Zweig unten -- die bekannte Usage haengt auch hier
+            # am Fehler, statt verloren zu gehen.
+            err = OWUIError(f"Unerwartete Response-Struktur: {self._redact(json.dumps(resp))[:300]}")
+            err.usage = resp.get("usage") or None
+            raise err from e
         except ProviderContentUnavailable as cu:
             reasoning_note = (
                 " (ein Reasoning-Feld lag vor, wird nicht als Antwort uebernommen)"
                 if cu.had_reasoning else ""
             )
+            # B2-Nachzug (General-PR-Nachzug 2026-12-17, Werk B2): `say` wirft
+            # HIER, BEVOR `self.last_usage` aktualisiert wird -- die bekannte
+            # Usage haengt deshalb am Fehler selbst, statt verloren zu gehen.
+            usage = resp.get("usage") or None
             if cu.truncated:
-                raise OWUIError(
+                err = OWUIError(
                     f"Antwort abgeschnitten (finish_reason=length), kein verwertbarer "
                     f"Endinhalt{reasoning_note} (chat_id={self.chat_id})."
-                ) from None
-            raise OWUIError(
-                f"kein verwertbarer Endinhalt (content leer/fehlt){reasoning_note} "
-                f"(chat_id={self.chat_id})."
-            ) from None
+                )
+            else:
+                err = OWUIError(
+                    f"kein verwertbarer Endinhalt (content leer/fehlt){reasoning_note} "
+                    f"(chat_id={self.chat_id})."
+                )
+            err.usage = usage
+            raise err from None
 
         self.history.append({"role": "assistant", "content": content})
         self.last_usage = resp.get("usage") or {}

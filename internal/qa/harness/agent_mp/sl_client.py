@@ -151,6 +151,16 @@ class SLSession:
                 reraised = type(exc)(redacted_text)
             except TypeError:
                 reraised = RuntimeError(redacted_text)
+            # B2-Nachzug (General-PR-Nachzug 2026-12-17, Rework-Runde 2):
+            # die Rekonstruktion oben baut ein KOMPLETT NEUES Objekt (nur
+            # aus dem redigierten Text) -- ein am Original `exc` (z.B.
+            # `owui_client.OWUIError`) gesetztes `.usage`-Attribut (die
+            # tatsaechlich empfangene, nicht-geheime Tokenzahl) wuerde sonst
+            # genau hier verloren gehen, BEVOR `runtime.py:_admitted_
+            # decision`/`submit` es lesen koennen. Additiv uebertragen,
+            # gilt fuer beide Zweige oben (type(exc)-Erfolg UND den
+            # RuntimeError-Fallback).
+            reraised.usage = getattr(exc, "usage", None)
             raise reraised from None
         ptok = res["usage"].get("prompt_tokens", 0)
         ctok = res["usage"].get("completion_tokens", 0)

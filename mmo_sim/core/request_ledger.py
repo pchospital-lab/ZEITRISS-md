@@ -1021,7 +1021,10 @@ def settle_received(run_dir: str | Path, record: dict) -> dict:
     return settled
 
 
-def finish_error(run_dir: str | Path, request_id: str, *, error: object, seconds: float = 0.0) -> None:
+def finish_error(
+    run_dir: str | Path, request_id: str, *, error: object, seconds: float = 0.0,
+    usage: dict | None = None,
+) -> None:
     """Versand fand statt (state war bereits `sent`), aber keine
     verwertbare Antwort (Timeout/Transportfehler/Ausnahme) -- die bereits in
     `begin()` committete Reservierung bleibt UNANGETASTET (kein Refund,
@@ -1036,12 +1039,26 @@ def finish_error(run_dir: str | Path, request_id: str, *, error: object, seconds
     `finish_received` -- ein Fehler beim Nachtragen der Dauer bricht HIER
     ab (`state=error` bleibt offen, wird nicht faelschlich `accounted`),
     ein Retry fuer dieselbe `request_id` traegt dieselbe Dauer dank der
-    `reconciled_seconds_request_ids`-Deduplizierung nicht doppelt nach."""
+    `reconciled_seconds_request_ids`-Deduplizierung nicht doppelt nach.
+
+    B2-Nachzug (General-PR-Nachzug 2026-12-17, Werk B2 bekannte Nutzung
+    auch beim Antwortfehler erhalten): `usage` ist additiv optional
+    (Default `None` -- bestehende Aufrufer ohne Usage verhalten sich
+    unveraendert). Traegt ein benannter Fehler (persona_api/owui) eine
+    tatsaechlich empfangene `usage` (z.B. `finish_reason=length` MIT
+    gemeldeten Tokenzahlen), wird sie HIER in den Fehlerdatensatz
+    uebernommen, statt verloren zu gehen -- `result_text` bleibt `None`
+    (kein erfundener Erfolg), die Reservierung bleibt unangetastet (kein
+    Refund, keine nachtraegliche `real_turn_usd`-Korrektur/Delta -- dieser
+    Pfad ruft `record_usd_delta` bewusst NICHT auf, ein Token-only-Fehler
+    bleibt ein unklarer Abschluss ohne synthetischen $-Wert)."""
     data = load_request(run_dir, request_id)
     if data is None or data.get("state") == "accounted":
         return
     data["state"] = "error"
     data["error"] = str(error)[:500]
+    if usage is not None:
+        data["usage"] = usage
     data["settled_ts"] = time.time()
     _write_request(run_dir, request_id, data)
     add_seconds(run_dir, request_id, seconds)

@@ -115,8 +115,10 @@ Produktschema.
 Anders als der Produkt-Adapter liest `player_turn()` in
 `group-harness.py` ausschliesslich `content`; liefert Qwen bei
 knappem `max_tokens` leeren `content` oder fehlt das Feld ganz,
-entsteht ein stiller Leer-Turn bzw. ein `KeyError` statt eines
-Reasoning-Fallbacks wie auf der Produktseite.
+entsteht ein stiller Leer-Turn bzw. ein `KeyError` statt des lauten,
+benannten Fail-Closed-Fehlers, den derselbe Fall auf der Produktseite
+ausloest (kein Reasoning-Fallback dort, s. Setup-Guide §Lokaler
+Modellserver, Abschnitt "Antwortvertrag fuer `content`").
 
 **Begriffe im Guide:**
 
@@ -677,6 +679,14 @@ Sonst landet ein Bug im Playtest, der eigentlich schon in der CI auffällt.
   QA-interne `group-harness.py`-Gap (ausschließlich `content`, kein
   Reasoning-Fallback) bleibt unverändert bestehen — betrifft nur diesen
   Harness, nicht den Produktpfad.
+- **2026-12-17 (Nachzug)** — Produktseite weiter praezisiert: ein
+  nichtleerer `content` MIT `finish_reason="length"` (vorher: gewinnt
+  immer) sowie reiner Whitespace-`content` und ein wahrheitswertiger,
+  aber nicht-`str`-`content` (dict/list) sind jetzt ebenfalls benannte
+  Fehler, kein stiller Teilerfolg/kein stiller Formfehler-Erfolg (siehe
+  Setup-Guide §Lokaler Modellserver, Abschnitt "Antwortvertrag fuer
+  `content`"). Der oben korrigierte Satz zur `group-harness.py`-Abgrenzung
+  spiegelt denselben praezisierten Produktvertrag.
 
 ---
 
