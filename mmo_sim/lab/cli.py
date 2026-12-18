@@ -426,7 +426,13 @@ def _run_controller(args, repo_root: Path, *, resume: bool) -> int:
         # play_bound_table` haelt JEDEN Tisch mit einem Mitglied ausserhalb
         # dieser Menge VOR jeder Treiberkonstruktion an (WAITING_HUMAN).
         table_id = resume_only_table.strip()
-        table_path = run_dir / "tables" / f"{table_id}.json"
+        # REWORK r2 (ENAMETOOLONG-Fix 20261218, Befund 2): derselbe
+        # bounded-oder-Legacy-Lesefallback wie `store.Table.load` -- ein
+        # langer `table_id` darf diesen Check nicht mit ENAMETOOLONG
+        # abbrechen, und ein Alttisch im Kompat-Fenster bleibt auffindbar.
+        table_path = core_store.resolve_for_read(
+            run_dir / "tables", kind="table", identity=(table_id,), natural_stem=table_id, suffix=".json",
+        )
         if not table_path.is_file():
             raise LabConfigError(
                 f"--resume-only-table verweist auf keinen vorhandenen gebundenen Tisch: {table_id!r} "

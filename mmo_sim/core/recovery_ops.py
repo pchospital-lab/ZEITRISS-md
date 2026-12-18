@@ -58,6 +58,7 @@ from pathlib import Path
 from . import request_ledger
 from . import save_compatibility as _save_compatibility
 from . import save_correction as _save_correction
+from . import store as _store
 from .admission import _atomic_write_json, read_table_decision
 from ..domain.zeitriss.save_correction import group_repair_key as _group_repair_key
 
@@ -267,12 +268,14 @@ def _require_synthetic_root(resolved_run_dir: Path) -> None:
 
 def _safe_file_token(value: str, *, label: str) -> str:
     """Identitaetsfelder, die DIREKT in einen neuen Dateinamen einfliessen
-    (z.B. `repair_key` fuer den P5-Grant-Pfad), werden hier GEPRUEFT statt
-    wie `save_correction._record_path` nur per `.replace('/', '_')`
-    entschaerft -- ein Pfadseparator/`..`/Nullbyte in einem vom Aufrufer
-    (CLI-Argument) stammenden Identitaetsfeld wird kontrolliert ABGELEHNT
+    (z.B. `repair_key` fuer den P5-Grant-Pfad), werden hier GEPRUEFT -- ein
+    Pfadseparator/`..`/Nullbyte in einem vom Aufrufer (CLI-Argument)
+    stammenden Identitaetsfeld wird kontrolliert ABGELEHNT
     (malformed_paths_json_counters_rejected), nicht stillschweigend
-    ersetzt."""
+    ersetzt. Das ist ORTHOGONAL zur Laengenbegrenzung in `store.
+    bounded_filename` (ENAMETOOLONG-Fix 20261218, s. `_p5_grant_path`/
+    `save_correction._record_path`): diese Funktion lehnt Trickzeichen ab,
+    `bounded_filename` begrenzt zusaetzlich die physische Namenslaenge."""
     if not isinstance(value, str) or not value:
         raise RecoveryUnsafeIdentityError(f"{label} muss ein nichtleerer String sein (erhalten: {value!r}).")
     if "/" in value or "\\" in value or "\x00" in value or ".." in value:
@@ -401,8 +404,17 @@ def _read_save_correction_record_strict(run_dir, repair_key_token: str) -> dict 
     rein lesend (lstat/resolve, kein Write) und erfolgt VOR jedem Nebeneffekt
     von `_record_path`."""
     resolved = _validate_run_dir_path(run_dir)
-    _safe_resolved_subpath(resolved, "save_corrections", f"{repair_key_token}.json")
-    path = _save_correction._record_path(resolved, repair_key_token)
+    # ENAMETOOLONG-Fix 20261218 (verschaerft REWORK r2 Befund 1): der
+    # hardcodierte Literalname MUSS denselben physischen Namen ergeben wie
+    # der tatsaechlich fuer LESEZUGRIFFE verwendete Pfad -- inkl. des
+    # Kompat-Fenster-Fallbacks (`_record_filename_for_read`), sonst prueft
+    # `_safe_resolved_subpath` einen NICHT-existierenden Literalpfad
+    # (lstat liefert `FileNotFoundError` -> `continue`, KEINE echte
+    # Symlink-Pruefung auf der tatsaechlichen Zieldatei) statt den echten
+    # (ggf. legacy- oder digest-benannten) physischen Namen.
+    filename = _save_correction._record_filename_for_read(resolved, repair_key_token)
+    _safe_resolved_subpath(resolved, "save_corrections", filename)
+    path = _save_correction._record_path_for_read(resolved, repair_key_token)
     data = _read_strict_json_file(path)
     if data is None:
         return None
@@ -815,8 +827,48 @@ def _p3_audit_path(run_dir, audit_key: str) -> Path:
 
 def _p5_grant_path(run_dir, repair_key_token: str) -> Path:
     """R2-PATH-LEASE-Fix: analog `_p3_audit_path` -- `recovery`, `p5_grants`
-    UND die Zieldatei werden einzeln geprueft."""
-    return _safe_resolved_subpath(Path(run_dir), "recovery", "p5_grants", f"{repair_key_token}.json")
+    UND die Zieldatei werden einzeln geprueft.
+
+    ENAMETOOLONG-Fix 20261218 (zusaetzlicher Fund ueber die urspruengliche
+    Fix-Spec-Liste hinaus, per Codelesen belegt): `plan_p5`/`apply_p5`
+    pruefen NUR `state`/`last_reason`/`attempts_used` des Korrekturdatensatzes
+    -- NICHT dessen Rolle (`save_correction.ROLE_CREATION` vs. `ROLE_GROUP`).
+    Ein Gruppenmitglied-Datensatz (langer `group_repair_key`, bis zu ~374
+    Byte) kann GENAUSO `state=hold`+`last_reason='unjustified_semantic_
+    drift'`+`attempts_used=1` erreichen wie ein Erschaffungsdatensatz --
+    `_safe_file_token` lehnt nur Trickzeichen ab, begrenzt aber NICHT die
+    Laenge. Ohne diesen Fix waere ein P5-Grant fuer ein solches
+    Gruppenmitglied derselbe `ENAMETOOLONG`-Fehler, nur am Operatorpfad
+    statt am Spielerpfad."""
+    filename = _store.bounded_filename(
+        kind="p5_grant", identity=(repair_key_token,), natural_stem=repair_key_token, suffix=".json",
+    )
+    return _safe_resolved_subpath(Path(run_dir), "recovery", "p5_grants", filename)
+
+
+def _p5_grant_path_for_read(run_dir, repair_key_token: str) -> Path:
+    """REWORK r4 (Finding 4d, Nachzug PR#3329): LESENDES Pendant zu
+    `_p5_grant_path`. `plan_p5`s `already_applied`-Pruefung MUSS einen VOR
+    diesem Fix im Kompat-Fenster `(200,255]` natuerlich benannten Alt-Grant
+    GENAUSO finden wie `list_p5_grants`s Verzeichnis-Scan -- sonst listet
+    der Scan den Grant (`listed=1`), waehrend `plan_p5` ihn als 'nicht
+    vorhanden' meldet (`already_applied=False`, obwohl bereits ein Grant
+    existiert; belegt: `offline/BEOBACHTUNG.json` `old_p5={listed:1,
+    already_applied:false}`). Beide zulaessigen Namen werden EINZELN ueber
+    denselben Pfadschutz wie `_p5_grant_path` selbst geprueft -- rein
+    lesend, kein `mkdir`, kein erneutes Waehlen nach einem Seiteneffekt."""
+    bounded_name = _store.bounded_filename(
+        kind="p5_grant", identity=(repair_key_token,), natural_stem=repair_key_token, suffix=".json",
+    )
+    bounded_path = _safe_resolved_subpath(Path(run_dir), "recovery", "p5_grants", bounded_name)
+    if bounded_path.exists():
+        return bounded_path
+    legacy_name = _store.legacy_natural_filename(natural_stem=repair_key_token, suffix=".json")
+    if legacy_name != bounded_name and len(legacy_name.encode("utf-8")) <= 255:
+        legacy_path = _safe_resolved_subpath(Path(run_dir), "recovery", "p5_grants", legacy_name)
+        if legacy_path.exists():
+            return legacy_path
+    return bounded_path
 
 
 def _ensure_parent_dir(path: Path) -> None:
@@ -1077,7 +1129,11 @@ _P5_BOUND_KEYS = (
 
 
 def _p5_record_pre_state_hash(run_dir, repair_key_token: str) -> str:
-    path = _save_correction._record_path(run_dir, repair_key_token)
+    # REWORK r2 Befund 1: Lesezugriff -- derselbe Kompat-Fenster-Fallback
+    # wie `save_correction.load_record`, damit ein im Fenster `(200, 234]`
+    # Byte unter dem alten Schema geschriebener Datensatz fuer den
+    # Vorzustandshash gefunden wird statt faelschlich als fehlend zu gelten.
+    path = _save_correction._record_path_for_read(run_dir, repair_key_token)
     return _sha256_bytes(path.read_bytes())
 
 
@@ -1120,7 +1176,7 @@ def plan_p5(
         )
     generation_binding = record_generation
     pre_hash = _p5_record_pre_state_hash(resolved, token)
-    existing_grant = _read_strict_json_file(_p5_grant_path(resolved, token))
+    existing_grant = _read_strict_json_file(_p5_grant_path_for_read(resolved, token))
     return {
         "action": P5_ACTION, "repair_key": repair_key,
         "persona_key": record.get("persona_key"), "char_id": record.get("char_id"),
@@ -1253,7 +1309,13 @@ def inspect_p5_candidates(run_dir) -> list[dict]:
         repair_key = record.get("repair_key")
         if not isinstance(repair_key, str):
             continue
-        grant = _read_strict_json_file(_p5_grant_path(resolved, repair_key))
+        # NACHZUG r2 (F3, P5): `_p5_grant_path_for_read` statt des reinen
+        # bounded-Pfads -- `plan_p5` nutzt bereits diesen Resolver (REWORK
+        # r4 Finding 4d), `inspect_p5_candidates` tat es bisher NICHT und
+        # meldete einen im Kompat-Fenster natuerlich benannten Alt-Grant
+        # faelschlich als "nicht vorhanden" (`already_granted=False`),
+        # obwohl `list_p5_grants`/`plan_p5` denselben Grant bereits fanden.
+        grant = _read_strict_json_file(_p5_grant_path_for_read(resolved, repair_key))
         out.append({
             "repair_key": repair_key, "persona_key": record.get("persona_key"),
             "char_id": record.get("char_id"), "already_granted": grant is not None,
@@ -1306,7 +1368,16 @@ def try_consume_p5_allowance(run_dir, *, repair_key: str, record: dict) -> bool:
         token = _safe_file_token(repair_key, label="repair_key")
     except RecoveryUnsafeIdentityError:
         return False
-    grant = _read_strict_json_file(_p5_grant_path(resolved, token))
+    # NACHZUG r2 (F3, P5): `_p5_grant_path_for_read` statt des reinen
+    # bounded-Pfads -- Inspektion/Verbrauch muessen DIESELBE eindeutig und
+    # sicher aufgeloeste Datei nutzen wie Liste/Plan (die bereits ueber
+    # diesen Resolver gehen). `grant_path` wird unten fuer das Rueckschreiben
+    # WIEDERVERWENDET, statt erneut (und ggf. abweichend) aufgeloest zu
+    # werden -- so schreibt der Verbrauch GENAU in die Datei zurueck, aus
+    # der er gelesen hat (kein zweiter, duplizierender Grant unter dem
+    # bounded-Digest-Namen neben einem lebenden Alt-Grant).
+    grant_path = _p5_grant_path_for_read(resolved, token)
+    grant = _read_strict_json_file(grant_path)
     if grant is None:
         return False
     if grant.get("action") != P5_ACTION:
@@ -1359,7 +1430,7 @@ def try_consume_p5_allowance(run_dir, *, repair_key: str, record: dict) -> bool:
         consumed = dict(grant)
         consumed["consumed"] = True
         consumed["consumed_ts"] = time.time()
-        _atomic_write_json(_p5_grant_path(resolved, token), consumed)
+        _atomic_write_json(grant_path, consumed)
     return True
 
 
@@ -1601,13 +1672,17 @@ def discard_unclear_blocking_reason(run_dir, table, chrononaut_id: str) -> str |
             return not (isinstance(data, dict) and data.get("table_id") == table.table_id)
         return not isinstance(data, dict)
 
-    plan_path = run_dir / "completion" / f"{section_id}__plan.json"
+    # REWORK r3 (B): ueber die `_for_read`-Varianten statt direkter
+    # Namensformel -- treffen damit denselben (ggf. digest-/legacy-)
+    # physischen Namen wie `store.complete_section`/`finalize_section_
+    # after_reflection` tatsaechlich schreiben.
+    plan_path = _store._completion_plan_path_for_read(run_dir, section_id)
     if _unclear(plan_path, kind="table_dict"):
         return (
             "ein vorhandener Abschluss-Plan dieses Abschnitts ist gerade nicht eindeutig "
             "lesbar (sicherer Stopp, kein Verwurf, kein automatischer Weiterzug)."
         )
-    final_path = run_dir / "completion" / f"{section_id}__final.json"
+    final_path = _store._completion_final_path_for_read(run_dir, section_id)
     if _unclear(final_path, kind="table_dict"):
         return (
             "ein vorhandenes Abschluss-Ergebnis dieses Abschnitts ist gerade nicht eindeutig "
@@ -1619,7 +1694,8 @@ def discard_unclear_blocking_reason(run_dir, table, chrononaut_id: str) -> str |
             "ein vorhandenes Korrektur-Roharchiv dieses Abschnitts ist gerade nicht eindeutig "
             "lesbar (sicherer Stopp, kein Verwurf, kein automatischer Weiterzug)."
         )
-    record_path = _save_correction._record_path(run_dir, repair_key)
+    # REWORK r2 Befund 1: Lesezugriff -- Kompat-Fenster-Fallback.
+    record_path = _save_correction._record_path_for_read(run_dir, repair_key)
     if _unclear(record_path, kind="dict"):
         return (
             "ein vorhandener Korrekturdatensatz dieses Abschnitts ist gerade nicht eindeutig "
@@ -1749,8 +1825,26 @@ def _discard_recovery_new_section_work_present(run_dir, table) -> bool:
         return False
     if table.sl_log or table.table_messages:
         return True
-    safe_component = table.table_id.replace("/", "_").replace("\\", "_")
-    history_path = Path(run_dir) / "gm_sessions" / safe_component / "sl_history.jsonl"
+    # REWORK r3 (D): konvergiert auf denselben Helfer wie der Writer
+    # (`adapters.gm_owui.GmOwuiTransport.__init__`) -- das bisherige lokale
+    # Zwei-Zeichen-Escape (`/`+`\`) wich vom Writer (nur `/`) ab (latente
+    # Drift, reale table_ids tragen kein `\`); `resolve_for_read` liest
+    # jetzt die TATSAECHLICHE Platten-Wahrheit des Writers, inkl. Digest-
+    # Zweig fuer lange `table_id`.
+    #
+    # NACHZUG r4 (01_REVIEW.md "Doppelbestand", history_discard_gate):
+    # `_store.resolve_gm_session_history_dir` statt der reinen `resolve_
+    # for_read`-Verzeichnis-Praeferenz -- ein leerer Digest-Ordner neben
+    # einem einzigen echten legacy-Historienordner wuerde sonst faelschlich
+    # als "keine Historie" gelesen (s. dort fuer die volle Begruendung).
+    # Ein widerspruechlicher Doppelbestand bedeutet GENAUSO 'Arbeit liegt
+    # vor' wie eine gefundene Historie -- sicherer Halt statt stillem
+    # Discard-Go.
+    try:
+        gm_session_dir = _store.resolve_gm_session_history_dir(run_dir, table.table_id)
+    except _store.AmbiguousLegacyStateError:
+        return True
+    history_path = gm_session_dir / "sl_history.jsonl"
     if not history_path.exists():
         return False
     try:

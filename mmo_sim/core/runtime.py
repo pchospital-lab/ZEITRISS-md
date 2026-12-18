@@ -1473,8 +1473,22 @@ class SectionRuntime:
                 controller, sid, ts, contexts_by_persona, states_dir,
             )
             if reflections_ok:
-                completion = store.finalize_section_after_reflection(self.lobby, self.table, sid)
-                self._emit("section_completed", ts, payload={"section_id": sid, "members": completion.members_completed})
+                completion = store.finalize_section_after_reflection(
+                    self.lobby, self.table, sid,
+                    persona_state_store=self.persona_state_store, states_dir=states_dir,
+                )
+                # NACHZUG r2 (F1): `section_completed` folgte bisher
+                # UNBEDINGT auf diesen Aufruf, selbst wenn PHASE 2 kontrolliert
+                # ablehnt (`completion.success=False`, s. `finalize_section_
+                # after_reflection`s neue Plan-/Guard-Konsistenzpruefungen) --
+                # ein abgelehnter Abschnitt darf NIE als abgeschlossen gemeldet
+                # werden. Bei Ablehnung feuert stattdessen dasselbe `section_
+                # completion_rejected`-Ereignis wie an jeder anderen Stelle
+                # dieser Funktion.
+                if completion.success:
+                    self._emit("section_completed", ts, payload={"section_id": sid, "members": completion.members_completed})
+                else:
+                    self._emit("section_completion_rejected", ts, payload={"section_id": sid, "reason": completion.reason})
             else:
                 # P1 (R4-Rundenabschluss): ein getypter Admission-Stop
                 # waehrend der Pflichtreflexion bekommt eine EIGENE, vom
@@ -1648,10 +1662,27 @@ class SectionRuntime:
             for pk in self.table.members:
                 hit = harvested.get(pk)
                 if hit is None:
-                    hit = store._load_pending_valid_block(
-                        self.lobby.run_dir, self.table.table_id, section_id,
-                        self.table.chrononaut_ids[pk],
-                    )
+                    # NACHZUG r5 (01_REVIEW.md "twins_save"): ein
+                    # widerspruechlicher Doppelbestand im Pending-Valid-
+                    # Cache (`AmbiguousLegacyStateError`, bounded UND
+                    # legacy-natuerlicher Pfad existieren gleichzeitig) darf
+                    # an dieser vorgezogenen Lesestelle NICHT roh durch-
+                    # schlagen -- derselbe kontrollierte, mitglied-benannte
+                    # Halt wie der bestehende Cache-Lesecatch in
+                    # `complete_section`. Keine Auswahl/Veroeffentlichung/
+                    # Planbindung/Nachforderung, beide widerspruechlichen
+                    # Belege bleiben unangetastet.
+                    try:
+                        hit = store._load_pending_valid_block(
+                            self.lobby.run_dir, self.table.table_id, section_id,
+                            self.table.chrononaut_ids[pk],
+                        )
+                    except store.AmbiguousLegacyStateError:
+                        return (
+                            f"Mitglied {pk!r}: widerspruechlicher Doppelbestand im Pending-Valid-"
+                            "Cache -- kontrollierter Halt, keine Auswahl/Veroeffentlichung auf "
+                            "widerspruechlicher Grundlage."
+                        )
                 if hit is None:
                     # Kein content-/Cache-Beleg fuer dieses Mitglied -- Sache
                     # von `complete_section`s `missing`-Zweig, nicht dieses Gates.
@@ -2014,6 +2045,34 @@ class SectionRuntime:
         # jedem Transport, bereits gueltig geerntete Mitglieder bleiben
         # dabei unangetastet (R12-W75/W76, s. dort).
         if save_correction.has_open_group_round(self.lobby.run_dir, self.table.table_id, section_id):
+            return finalize("", resume_section_id=section_id)
+
+        # NACHZUG r4 (01_REVIEW.md "FORGE nach dem Halt wieder in den
+        # Abschluss fuehren"): der obige Markercheck sieht NUR eine Runde,
+        # deren `.open.json`-Marker noch steht. Zwischen "vorherige Runde
+        # durabel verarbeitet, Marker geloescht" und "naechste Rundennummer
+        # ermittelt, neuer Marker geschrieben" liegt ein enges Fenster -- ein
+        # dort unresolvbarer Zaehler (`CounterReadUnresolvedError`, s.
+        # `save_correction._next_round_no`) haelt `pursue_group_save_
+        # correction` kontrolliert, OHNE dass fuer DIESES Fenster irgendein
+        # Marker mehr existiert. Ohne eigenen Nachweis wuerde ein Wiederein-
+        # stieg in einem FRISCHEN Prozess (Neustart nach genau diesem Halt)
+        # dieses Fenster NICHT erkennen und stattdessen einen unnoetigen,
+        # falschen GM-/Story-Zug ausloesen, obwohl die eigentlich noch
+        # ausstehende Korrektur (Mitgliedsrecord bleibt offen, Budget nicht
+        # erschoepft) weiterhin durabel ansteht. `exhausted=False` erweitert
+        # `has_unfinished_group_round` GENAU um dieses Fenster -- EXPLIZIT
+        # nur den NICHT erschoepften Fall (ein bereits erschoepfter
+        # Datensatz bleibt bewusst unberuehrt, s. Docstring dort: GENAU der
+        # Kompat-/Best-effort-Weg der `test_savecompat_*`-Faelle darf nach
+        # einer erfolgreichen Reparatur weiterhin ganz normal weiterspielen,
+        # keine dauerhafte Sperre). Der bereits bestehende idempotente
+        # `finalize -> complete_section -> pursue`-Weg greift danach erneut
+        # und liest den -- inzwischen ggf. wieder lesbaren -- Zaehler
+        # erneut, STATT ihn zu ignorieren.
+        if save_correction.has_unfinished_group_round(
+            self.lobby.run_dir, self.table.table_id, section_id, exhausted=False,
+        ):
             return finalize("", resume_section_id=section_id)
 
         # Stage J, Lauf 3 (ZR-R8-LIVESYNC-PALIMPSEST-20261119-R1, Entry-

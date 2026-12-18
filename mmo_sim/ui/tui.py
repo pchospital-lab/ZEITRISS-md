@@ -27,6 +27,7 @@ P2-Fertigstellung (I3, REVIEW-P2.md §I3):
 from __future__ import annotations
 
 import datetime
+import errno
 import json
 import os
 import threading
@@ -3232,8 +3233,26 @@ class TuiSession:
         lobby = core_store.Lobby(self.run_dir, table_size_policy=ZeitrissTableSizePolicy())
         if lobby.is_locked(chrononaut_id) != table.table_id:
             return False
-        safe_table_component = table.table_id.replace("/", "_").replace("\\", "_")
-        history_path = Path(self.run_dir) / "gm_sessions" / safe_table_component / "sl_history.jsonl"
+        # REWORK r3 (D): konvergiert auf denselben Helfer wie der Writer
+        # (`adapters.gm_owui.GmOwuiTransport.__init__`) und der analoge
+        # Spiegel in `recovery_ops._discard_recovery_new_section_work_
+        # present` -- alle drei muessen sich auf denselben physischen
+        # Verzeichnisnamen einigen (korrigiert nebenbei die bisherige
+        # `\`-Escape-Drift, reale table_ids tragen kein `\`).
+        #
+        # NACHZUG r4 (01_REVIEW.md "Doppelbestand", history_discard_gate):
+        # `core_store.resolve_gm_session_history_dir` statt der reinen
+        # `resolve_for_read`-Verzeichnis-Praeferenz -- ein leerer Digest-
+        # Ordner neben einem einzigen echten legacy-Historienordner wuerde
+        # sonst faelschlich als "keine Historie" gelesen (s. dort fuer die
+        # volle Begruendung). Ein widerspruechlicher Doppelbestand ist
+        # GENAUSO wenig 'beweisbar unbenutzt' wie eine gefundene Historie --
+        # kein Discard auf unklarer Grundlage.
+        try:
+            gm_session_dir = core_store.resolve_gm_session_history_dir(self.run_dir, table.table_id)
+        except core_store.AmbiguousLegacyStateError:
+            return False
+        history_path = gm_session_dir / "sl_history.jsonl"
         if history_path.exists():
             try:
                 history_text = history_path.read_text(encoding="utf-8")
@@ -6480,8 +6499,19 @@ class TuiSession:
         # I3: "besitzt keinen verbundenen Dateiexport" -- jetzt ZUSAETZLICH
         # eine eigenstaendige Exportdatei schreiben (kein Harness-Wrapper).
         try:
+            # REWORK r3 (E): `pid` (participant_id/persona_key) hat KEIN
+            # Laengenlimit im Schema (`PARTICIPANT_ID_PATTERN = '^[a-z][a-
+            # z0-9_]*$'`, kein `maxLength`) UND die reale CASE-Evidenz
+            # zeigt bereits bis zu 34 Byte lange, offenbar komponierte
+            # Werte (z.B. `oracle_community_p5911138aad08447b`) -- ein
+            # struktureller Kurz-Beleg ist NICHT zweifelsfrei moeglich (s.
+            # Report). Konservativ gebunden statt ausgeschlossen.
+            from ..core._pathnames import bounded_filename
             self.exports_dir.mkdir(parents=True, exist_ok=True)
-            export_path = self.exports_dir / f"{pid.replace('/', '_')}.json"
+            export_filename = bounded_filename(
+                kind="player_export", identity=(pid,), natural_stem=pid, suffix=".json",
+            )
+            export_path = self.exports_dir / export_filename
             export_path.write_text(text, encoding="utf-8")
             self._print(f"Zusaetzlich als Datei gespeichert: {export_path}")
         except OSError as e:
@@ -12352,20 +12382,47 @@ class TuiSession:
             )
             self._offer_orphan_recovery_menu()
             return
-        except OSError:
-            # W24b (Storage-HOLD Ehrlichkeit, BRIEF-W24b.md Punkt 1): reiner
-            # Schreibrechtefehler (Storage gesperrt/keine Berechtigung) OHNE
-            # offene Reservierung -- hier IST ein spaeterer Retry ueber
-            # 'n'/[fortsetzen] tatsaechlich sinnvoll, sobald Storage/
-            # Anbindung wieder verfuegbar sind (anders als beim
-            # OpenReservationExistsError-HOLD oben).
-            self._print(
-                "Speichern/Anbindung gerade nicht moeglich (Storage gesperrt oder keine Schreibrechte) "
-                "-- der zuletzt gueltige, bereits gespeicherte Stand bleibt erhalten, kein Datenverlust. "
-                "Dieser Versuch wurde sicher abgebrochen, zurueck ins Hauptmenue; spaeter erneut ueber "
-                "'n'/[fortsetzen] versuchen, sobald Storage/Anbindung wieder verfuegbar sind. Keine "
-                "Fehlerdetails in dieser Ansicht (Schutz vor Secret-/Innendetail-Lecks)."
-            )
+        except OSError as exc:
+            # REWORK r4 (Finding 5, Nachzug PR#3329): die vorherige Fassung
+            # meldete bei JEDEM OSError pauschal "Storage gesperrt/keine
+            # Schreibrechte", versprach Verlustfreiheit und empfahl einen
+            # Retry -- fuer einen reinen Rechte-/Sperrfehler (EACCES/EPERM,
+            # bei dem der Write selbst nie begann) ist das zutreffend. Ein
+            # STATUSFEHLER beim Aufloesen/Lesen (EIO, ENAMETOOLONG, jeder
+            # andere unklassifizierte errno) bedeutet dagegen einen UNKLAREN
+            # Zustand -- nur echte Abwesenheit (kein OSError) darf je
+            # "fehlender Marker" bedeuten. Fuer diese Klasse wird WEDER
+            # Verlustfreiheit zugesichert NOCH ein Retry empfohlen NOCH ein
+            # weiterer Versand ausgeloest (diese `except`-Klausel kehrt in
+            # JEDEM Zweig sofort zurueck, bevor irgendein Completion-/Save-
+            # Code erneut laeuft). Operation/Fehlerklasse/errno bleiben fest
+            # und numerisch diagnostizierbar -- NIE `exc.filename`/`str(exc)`
+            # (koennte reale Pfade/Konfigurationsfragmente enthalten).
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                # Reiner Rechte-/Sperrfehler OHNE offene Reservierung --
+                # hier IST ein spaeterer Retry ueber 'n'/[fortsetzen]
+                # tatsaechlich sinnvoll, sobald Storage/Anbindung wieder
+                # verfuegbar sind (anders als beim OpenReservationExistsError-
+                # HOLD oben UND anders als beim unklaren Statusfehler unten).
+                self._print(
+                    "Speichern/Anbindung gerade nicht moeglich (Storage gesperrt oder keine Schreibrechte) "
+                    "-- der zuletzt gueltige, bereits gespeicherte Stand bleibt erhalten, kein Datenverlust. "
+                    "Dieser Versuch wurde sicher abgebrochen, zurueck ins Hauptmenue; spaeter erneut ueber "
+                    "'n'/[fortsetzen] versuchen, sobald Storage/Anbindung wieder verfuegbar sind. Keine "
+                    "Fehlerdetails in dieser Ansicht (Schutz vor Secret-/Innendetail-Lecks)."
+                )
+            else:
+                # EIO/ENAMETOOLONG/jeder andere unklassifizierte Statusfehler:
+                # unklarer Zustand -- der Spieler erfaehrt "Abschluss
+                # unbestaetigt", KEINE Verlustfreiheits-/Retry-Zusage, KEIN
+                # weiterer Versand aus diesem unklaren Zustand.
+                self._print(
+                    f"Abschluss unbestaetigt: Speicherzugriff lieferte einen unklaren Statusfehler "
+                    f"(Fehlerklasse {type(exc).__name__}, errno={exc.errno}) beim Aufloesen/Lesen des "
+                    "Abschlussstands. Kein weiterer Versand, bis dieser Zustand geklaert ist; keine "
+                    "Verlustfreiheits- oder Retry-Zusage aus unklarem Zustand. Keine Pfad-/"
+                    "Konfigurationsdetails in dieser Ansicht (Schutz vor Secret-/Innendetail-Lecks)."
+                )
             return
         except ProviderQuotaPausedError as exc:
             # FIX5B (Review-Blocker Punkt 1): ein NORMALES, erholbares

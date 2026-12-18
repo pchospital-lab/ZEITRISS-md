@@ -170,6 +170,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit, urlunsplit
 
+from mmo_sim.core._pathnames import resolve_for_read
+
 _ID_RE_A13 = re.compile(r"^[A-Za-z0-9_-]+\Z")
 
 
@@ -212,6 +214,44 @@ def _resolve_within_root(data_root: Path, rel: str) -> Path:
     if resolved != root_resolved and root_resolved not in resolved.parents:
         raise A13SourceError(f"Quellenpfad verlaesst das Datenroot: {rel!r}")
     return candidate
+
+
+def _completion_rel(
+    data_root: Path, kind: str, identity: tuple, natural_stem: str, suffix: str,
+) -> str:
+    """REWORK r3 (A13): der Abschluss-Dateiname kann -- wie Marker/Zaehler/
+    Record/Pending-Cache -- bei langem section_id/chrononaut_id das 200-Byte-
+    Fenster ueberschreiten und liegt dann DIGEST-benannt auf Platte
+    (store._completion_*_path via bounded_filename). Dieser Audit-Leser MUSS
+    denselben Namen wie der Writer aufloesen, sonst meldet er einen real
+    aufgezeichneten Abschluss faelschlich als 'fehlt'. Containment-Gate
+    (_resolve_within_root) zuerst, dann Namenswahl (bounded zuerst, Alt-Name
+    nur im Kompat-Fenster), dann der regulaere read_relative-Pfad -- die
+    Symlink-Ablehnung dort bleibt autoritativ."""
+    completion_dir = _resolve_within_root(data_root, "completion")
+    chosen = resolve_for_read(
+        completion_dir, kind=kind, identity=identity,
+        natural_stem=natural_stem, suffix=suffix,
+    )
+    return f"completion/{chosen.name}"
+
+
+def _table_rel(data_root: Path, table_id: str) -> str:
+    """REWORK r4 (Finding 4, Nachzug PR#3329): identisches Muster zu
+    `_completion_rel` -- `store.Table.persist()` schreibt `tables/<name>.
+    json` ueber `table_json_name`/`bounded_filename` (Digest-benannt ab
+    ~196 Byte `table_id`, s. `_NATURAL_NAME_MAX_BYTES`). Der naive, hier
+    vormals verwendete Name `tables/{table_id}.json` erreicht die Tischdatei
+    deshalb nur noch, solange `table_id` UNTER dieser Schwelle bleibt --
+    darueber meldete `build_source_report` faelschlich die Pflichtquelle
+    als fehlend (`report_195=source_read`, `report_196=table_missing`).
+    Containment-Gate (`_resolve_within_root`) zuerst, dann Namenswahl."""
+    tables_dir = _resolve_within_root(data_root, "tables")
+    chosen = resolve_for_read(
+        tables_dir, kind="table", identity=(table_id,),
+        natural_stem=table_id, suffix=".json",
+    )
+    return f"tables/{chosen.name}"
 
 
 def _read_json_source(path: Path) -> tuple["dict | list | None", "str | None", "str | None"]:
@@ -448,7 +488,8 @@ def _load_completion(
         return data, digest, error
 
     for kind in ("plan", "final"):
-        rel = f"completion/{section_id}__{kind}.json"
+        rel = _completion_rel(
+            data_root, f"completion_{kind}", (section_id,), section_id, f"__{kind}.json")
         data, digest, error = read_relative(rel, f"completion-{kind}")
         if error == "fehlt":
             out["partial_reasons"].append(f"{rel} fehlt -- Abschlussquelle nicht aufgezeichnet.")
@@ -476,7 +517,8 @@ def _load_completion(
             if not isinstance(member_plan, dict):
                 raise A13SourceError(f"Planmitglied {pk!r} ungueltig -- Hold.")
             _a13_check_save_identity(member_plan.get("save"), cid, f"Plan-Save {pk!r}")
-        guard_rel = f"completion/{cid}__{section_id}.json"
+        guard_rel = _completion_rel(
+            data_root, "completion_guard", (cid, section_id), f"{cid}__{section_id}", ".json")
         guard, guard_sha, error = read_relative(guard_rel, f"Guard {pk!r}")
         if error == "fehlt":
             out["partial_reasons"].append(f"Abschluss-Guard fuer {pk!r} fehlt -- nicht aufgezeichnet.")
@@ -716,15 +758,16 @@ def build_source_report(
     # Pflichtquelle: EINHEITLICHER Rootcheck (auch Elternlinks von `tables/`)
     # -- eine Verzeichnislink-Flucht aus dem Datenroot wird VOR dem Read
     # abgewiesen, nicht erst am (womoeglich verlinkten) Endergebnis erkannt.
-    table_path = _resolve_within_root(data_root, f"tables/{table_id}.json")
+    table_rel = _table_rel(data_root, table_id)
+    table_path = _resolve_within_root(data_root, table_rel)
     table_data, table_sha, table_err = _read_json_source(table_path)
     if table_err:
         # Pflichtquelle: unlesbar/fehlend ist ein kontrollierter Fehler, kein
         # leerer gesunder Bericht (02_AUFTRAG_A13.md §4).
-        raise A13SourceError(f"Pflichtquelle tables/{table_id}.json unlesbar/fehlend: {table_err}")
+        raise A13SourceError(f"Pflichtquelle {table_rel} unlesbar/fehlend: {table_err}")
     if table_data.get("table_id") != table_id:
         raise A13SourceError(
-            f"tables/{table_id}.json enthaelt table_id={table_data.get('table_id')!r} -- Bindungsfehler."
+            f"{table_rel} enthaelt table_id={table_data.get('table_id')!r} -- Bindungsfehler."
         )
     source_reads.append((table_path, table_sha))
     members = list(table_data.get("members") or [])
@@ -791,7 +834,7 @@ def build_source_report(
     local_report = generate_report(sl_events)
     excerpts = extract_provenance_excerpts(sl_events)
     for ex in excerpts:
-        _enrich_excerpt_with_pointer(ex, table_data, f"tables/{table_id}.json", table_sha)
+        _enrich_excerpt_with_pointer(ex, table_data, table_rel, table_sha)
 
     completion = _load_completion(
         data_root, table_id, section_id, members, chrononaut_ids, run_id_value, excerpts, source_reads,
@@ -863,7 +906,7 @@ def build_source_report(
         "table": {
             "table_id": table_data.get("table_id"), "leader": table_data.get("leader"),
             "members": members, "chrononaut_ids": chrononaut_ids, "status": table_data.get("status"),
-            "source": {"path": f"tables/{table_id}.json", "sha256": table_sha},
+            "source": {"path": table_rel, "sha256": table_sha},
         },
         "sl_log": {
             "turns": local_report.total_events, "source": "table.sl_log",

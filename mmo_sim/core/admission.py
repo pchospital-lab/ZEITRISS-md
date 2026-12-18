@@ -28,6 +28,13 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
+# ENAMETOOLONG-Fix 20261218, REWORK r3 (A): Leaf-Modul-Import (nur hashlib/
+# json) -- `store.py` importiert `admission` (`from .admission import
+# read_table_decision, try_commit_table_decision`), also darf `admission.py`
+# NICHT `store` importieren (Zyklus). `_pathnames.py` importiert nichts aus
+# `mmo_sim` zurueck -- zyklenfrei, s. Report.
+from ._pathnames import bounded_filename, resolve_for_read
+
 # A9/D4 (WEGKARTE §8, Plan-Critic A9, Vertrag 03 §6): SYNTHETISCHE,
 # konfigurierbare Tarife fuer die Offline-Budgetreservierung -- reale
 # Provider-Preise sind fuer diesen Bauauftrag ausdruecklich NICHT noetig
@@ -196,14 +203,32 @@ def _safe_table_component(table_id: str) -> str:
 
 
 def _table_stop_path(run_dir: Path, table_id: str) -> Path:
-    return Path(run_dir) / f"lab.stop.table.{_safe_table_component(table_id)}.json"
+    # REWORK r3 (A): `natural_stem` ist bereits der von `_safe_table_
+    # component` ESCAPTE String inkl. Praefix -- `legacy_natural_filename`
+    # (nur `/`->`_`) ist darauf ein No-op, der KURZE Name bleibt dadurch
+    # BYTE-IDENTISCH zur Altformel. `identity` traegt die ROHE `table_id`
+    # (Digest-Distinktheit), `kind` unterscheidet Stop von Decision.
+    filename = bounded_filename(
+        kind="table_stop", identity=(table_id,),
+        natural_stem=f"lab.stop.table.{_safe_table_component(table_id)}", suffix=".json",
+    )
+    return Path(run_dir) / filename
+
+
+def _table_stop_path_for_read(run_dir: Path, table_id: str) -> Path:
+    """LESENDES Pendant zu `_table_stop_path` -- Kompat-Fenster-Fallback
+    (`resolve_for_read`), s. REWORK r2 Befund 1 fuer die volle Herleitung."""
+    return resolve_for_read(
+        Path(run_dir), kind="table_stop", identity=(table_id,),
+        natural_stem=f"lab.stop.table.{_safe_table_component(table_id)}", suffix=".json",
+    )
 
 
 def read_table_stop(run_dir: str | Path, table_id: str) -> tuple[bool, str | None]:
     """`(blocked, reason)` fuer genau diesen Tisch. Rein lesend, fail-safe:
     existiert die Datei, ist der Tisch gestoppt (auch bei beschaedigtem
     Inhalt -- ein vorhandener Stopmarker gibt NIE still frei)."""
-    path = _table_stop_path(Path(run_dir), table_id)
+    path = _table_stop_path_for_read(Path(run_dir), table_id)
     if not path.exists():
         return False, None
     try:
@@ -225,7 +250,21 @@ def read_table_stop(run_dir: str | Path, table_id: str) -> tuple[bool, str | Non
 # am Entscheidungspunkt. `request_table_stop` (Stop) und `complete_section`
 # (Plan-Pin) konkurrieren um denselben Slot.
 def _table_decision_path(run_dir: Path, table_id: str) -> Path:
-    return Path(run_dir) / f"lab.decide.table.{_safe_table_component(table_id)}.json"
+    # REWORK r3 (A): s. `_table_stop_path`-Kommentar -- identisches Muster,
+    # eigener `kind` ("table_decision") fuer Digest-Distinktheit.
+    filename = bounded_filename(
+        kind="table_decision", identity=(table_id,),
+        natural_stem=f"lab.decide.table.{_safe_table_component(table_id)}", suffix=".json",
+    )
+    return Path(run_dir) / filename
+
+
+def _table_decision_path_for_read(run_dir: Path, table_id: str) -> Path:
+    """LESENDES Pendant zu `_table_decision_path`, Kompat-Fenster-Fallback."""
+    return resolve_for_read(
+        Path(run_dir), kind="table_decision", identity=(table_id,),
+        natural_stem=f"lab.decide.table.{_safe_table_component(table_id)}", suffix=".json",
+    )
 
 
 def read_table_decision(run_dir: str | Path, table_id: str) -> dict | None:
@@ -233,7 +272,7 @@ def read_table_decision(run_dir: str | Path, table_id: str) -> dict | None:
     Fail-safe: ein vorhandener, aber beschaedigter Record gibt NIE still frei,
     sondern `{"decision": "unknown"}` -- ein gefallener Entscheid wird nie als
     'kein Entscheid' fehlinterpretiert."""
-    path = _table_decision_path(Path(run_dir), table_id)
+    path = _table_decision_path_for_read(Path(run_dir), table_id)
     if not path.exists():
         return None
     try:
@@ -255,6 +294,21 @@ def try_commit_table_decision(
     `record` der eigene (soeben geschriebene) Entscheid, bei `won=False` der
     bereits vorhandene fremde Entscheid. Durabel ueber Prozesse/Neustarts."""
     path = _table_decision_path(Path(run_dir), table_id)
+    # REWORK r3 (A): VOR dem bounded `O_CREAT|O_EXCL`-Versuch den kompat-
+    # bewussten Leser befragen. Ein VOR diesem Fix unter dem NATUERLICHEN
+    # Namen (Kompat-Fenster (200, 255]) gefallener Entscheid liegt NICHT am
+    # bounded Digest-Pfad -- ohne diese Vorabpruefung gewaenne `O_CREAT|O_EXCL`
+    # dort faelschlich einen ZWEITEN Slot, und `read_table_decision` (bounded
+    # zuerst) lieferte danach still den NEUEN statt des alten Entscheids (O4-
+    # Verstoss: ein gefallener `plan_committed` darf nie unsichtbar werden).
+    # Identisches Muster wie `table_admission.request_table_stop`s `already`-
+    # Check. Die atomare Test-and-Set-Garantie fuer zwei GLEICHZEITIGE Neu-
+    # Erstbelegungen bleibt unveraendert: beide sehen `None` und werden
+    # weiterhin allein durch `O_CREAT|O_EXCL` entschieden (Legacy-Dateien
+    # entstehen nur durch Vor-Fix-Code, nie nebenlaeufig).
+    existing_decision = read_table_decision(run_dir, table_id)
+    if existing_decision is not None:
+        return False, existing_decision
     record: dict = {
         "schema": "table-decision/1",
         "table_id": table_id,
@@ -303,7 +357,21 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     Schreibens ab. Ein Fehler wird NICHT verschluckt: die verwaiste
     Temp-Datei wird bestmoeglich aufgeraeumt, die Ausnahme propagiert an den
     Aufrufer (R1-Prinzip: ein Schreibfehler ist kein stiller Erfolg)."""
-    tmp_path = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    # REWORK r4 (Finding 4, Nachzug PR#3329): der bisherige Temp-Suffix
+    # (`.tmp-{pid}-{hex8}`) ist VARIABEL lang, weil `os.getpid()` je nach
+    # Prozess 1 bis ~7 Ziffern liefert -- ein Ziel von 239 Byte + kurzer PID
+    # (".tmp-42-"...) passt noch unter NAME_MAX=255, dieselbe Operation mit
+    # einer laengeren PID (".tmp-4321-"...) ueberschreitet es (errno 36,
+    # belegt sowohl am Roharchiv- als auch am Ladedatensatz-Schreiber in
+    # `save_compatibility.py`). Der Suffix bleibt bewusst an `path.name`
+    # PRAEFIGIERT (mehrere bestehende Tests pruefen `*.tmp-*`-Verwaisung
+    # ueber genau dieses Praefix, z.B. `test_i2_gm_output_bound_and_
+    # reconciliation.py`/`test_e1_e2_lease_exit_paths_2026_09_28.py`) --
+    # NUR die PID entfaellt (keine variable Laenge mehr): `.tmp-` + 8 Hex-
+    # Ziffern ist FEST 13 Byte, UNABHAENGIG vom Prozess -- kuerzer als
+    # jeder bisherige (variable) Suffix, deckt also jeden Fall ab, den die
+    # alte Formel fuer IRGENDEINE PID je erreicht hat.
+    tmp_path = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex[:8]}")
     try:
         tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp_path, path)

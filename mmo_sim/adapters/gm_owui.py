@@ -27,6 +27,9 @@ import sys
 from pathlib import Path
 
 from .base import GMTransport, ProviderQuotaPausedError
+# ENAMETOOLONG-Fix 20261218, REWORK r3 (D): Leaf-Modul-Import (nur hashlib/
+# json) -- kein `core.store`-Import noetig/gewollt hier (schmaler Adapter).
+from ..core._pathnames import AmbiguousLegacyStateError, bounded_filename, legacy_natural_filename
 
 # FIX5 (GM-Seite, net-new -- dieser Adapter hatte zuvor KEINE Quota-/
 # Ratelimit-Behandlung): derselbe getypte Pausen-Zustand wie beim Persona-
@@ -119,10 +122,6 @@ def _load_sl_client_module(sl_client_path: Path):
     return module
 
 
-def _safe_component(value: str) -> str:
-    return value.replace("/", "_").replace("\\", "_")
-
-
 class GmOwuiTransport:
     """`GMTransport`-Implementierung: delegiert 1:1 an eine echte
     `SLSession`-Instanz (Contract bereits identisch zu `SLStub.turn()`, s. P1
@@ -152,7 +151,59 @@ class GmOwuiTransport:
         validated_output_limit_tokens = _validate_gm_output_limit_tokens(gm_output_limit_tokens)
         module = _load_sl_client_module(Path(sl_client_path))
         run_dir = Path(run_dir)
-        effective_dir = run_dir / "gm_sessions" / _safe_component(table_id) if table_id else run_dir
+        # REWORK r3 (D): `table_id` kann in `core.lobby_flow.py` aus
+        # Membernamen komponiert werden (dieselbe Ueberlaengen-Klasse wie
+        # die `Table._path`-Familie, s. r2). `bounded_filename` mit
+        # `suffix=""` liefert bei Ueberlaenge einen gueltigen Digest-
+        # Verzeichnisnamen (`gm_session_dir-<sha256>`). `kind="gm_session_
+        # dir"` ist NEU/distinkt -- keine Kollision mit anderen Familien.
+        # Konvergiert bewusst auf die gemeinsame `_safe_component` (nur
+        # `/`->`_`) statt des bisherigen lokalen Zwei-Zeichen-Escapes
+        # (`/`+`\`) -- behebt die latente Namensdrift gegen die Reader in
+        # `recovery_ops.py`/`ui/tui.py` (s. Report; reale table_ids tragen
+        # kein `\`, die Drift war rein theoretisch).
+        # REWORK r4 (Finding 4, Nachzug PR#3329): `resolve_for_read` statt
+        # `bounded_filename` direkt -- ein `table_id` an der 200/201-Byte-
+        # Grenze waehlte bisher je nach Laenge EIN ANDERES Verzeichnis
+        # (natuerlich bei 200 Byte, Digest bei 201 Byte), obwohl beide
+        # Aufrufe GENAU dieselbe Historie meinen (belegt: `gm_200=resume`,
+        # `gm_201=new` fuer einen bereits bestehenden `sl_history.jsonl`).
+        # `resolve_for_read` findet das bestehende Verzeichnis (bounded ODER
+        # legacy-natuerlich im Kompat-Fenster) VOR dem `mkdir` -- TUI/
+        # Recovery (`ui/tui.py`/`recovery_ops.py`), die denselben Resolver
+        # nutzen, sehen dieselbe Historie. Fehlt BEIDES (echter neuer Tisch),
+        # liefert `resolve_for_read` wie bisher den bounded-Pfad als Ziel.
+        # NACHZUG r2 (F3, GM-Historie): `resolve_for_read` allein
+        # vertraut dem bounded-Pfad SOBALD er als Verzeichnis existiert --
+        # fuer ein Verzeichnis ist "existiert" aber KEIN Beleg fuer
+        # tatsaechliche Historie (anders als bei einer Datei): ein leerer,
+        # erst nachtraeglich angelegter Digest-Ordner wuerde den bounded-
+        # Pfad liefern, WAEHREND die echte (einzige) Historie im legacy-
+        # natuerlichen Zwillingsordner liegt -- `resolve_for_read` sieht den
+        # Zwilling dann NIE, der Code startet faelschlich eine neue Sitzung.
+        # Diese Aufloesung bindet deshalb an die tatsaechlich VORHANDENE
+        # `sl_history.jsonl`, nicht an die blosse Verzeichnis-Existenz:
+        # bevorzugt den bounded-Ordner, WENN er echte Historie traegt;
+        # sonst den legacy-Ordner, WENN ER sie traegt; existiert in BEIDEN
+        # Kandidaten echte (widerspruechliche) Historie, haelt ein typisierter
+        # Fehler statt eines unbemerkten Neustarts. Der Normalfall (GENAU
+        # EIN Kandidat mit Historie, oder KEINER -- echter neuer Tisch)
+        # bleibt unveraendert.
+        if table_id:
+            bounded_name = bounded_filename(
+                kind="gm_session_dir", identity=(table_id,), natural_stem=table_id, suffix="",
+            )
+            bounded_dir = run_dir / "gm_sessions" / bounded_name
+            legacy_name = legacy_natural_filename(natural_stem=table_id, suffix="")
+            candidate_dirs = [bounded_dir]
+            if legacy_name != bounded_name and len(legacy_name.encode("utf-8")) <= 255:
+                candidate_dirs.append(run_dir / "gm_sessions" / legacy_name)
+            history_dirs = [d for d in candidate_dirs if (d / "sl_history.jsonl").exists()]
+            if len(history_dirs) > 1:
+                raise AmbiguousLegacyStateError(history_dirs[0], history_dirs[1])
+            effective_dir = history_dirs[0] if history_dirs else bounded_dir
+        else:
+            effective_dir = run_dir
         effective_dir.mkdir(parents=True, exist_ok=True)
         history_path = effective_dir / "sl_history.jsonl"
         # W51 (01_RESTAUFTRAG.md §3, 03_LIVE3_FUENFER_UND_LAUFZEIT.md

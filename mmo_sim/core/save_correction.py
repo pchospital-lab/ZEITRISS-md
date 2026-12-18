@@ -124,20 +124,71 @@ def _records_dir(run_dir: str | Path) -> Path:
     return d
 
 
+def _record_filename(repair_key: str) -> str:
+    """Nur der physische Dateiname fuer `repair_key` (OHNE Verzeichnis) --
+    ENAMETOOLONG-Fix 20261218: ein group-`repair_key`
+    (`domain.zeitriss.save_correction.group_repair_key`) ist bei einem
+    realen Fuenfertisch bis zu ~374 Byte lang, `.replace("/", "_")` allein
+    begrenzt die Laenge nicht (s. `store.bounded_filename`). Separat
+    aufrufbar, damit `recovery_ops._read_save_correction_record_strict`
+    GENAU DENSELBEN Namen fuer ihre Symlink-Sicherheitspruefung berechnen
+    kann, BEVOR `_record_path` (via `_records_dir`s `mkdir(exist_ok=True)`)
+    irgendeinen Seiteneffekt ausloest."""
+    return store.bounded_filename(
+        kind="save_correction_record", identity=(repair_key,), natural_stem=repair_key, suffix=".json",
+    )
+
+
 def _record_path(run_dir: str | Path, repair_key: str) -> Path:
-    safe = repair_key.replace("/", "_")
-    return _records_dir(run_dir) / f"{safe}.json"
+    return _records_dir(run_dir) / _record_filename(repair_key)
+
+
+def _record_path_for_write(run_dir: str | Path, repair_key: str) -> Path:
+    # REWORK r4 (Finding 3): `resolve_for_mutation` statt des reinen Digest-
+    # Namens, NUR fuer den tatsaechlichen Schreibziel-Aufruf (`_write_record`
+    # unten) -- ein bereits bestehender natuerlicher Alt-Record im Kompat-
+    # Fenster `(200, 255]` wird fortgeschrieben statt dupliziert (s.
+    # Fix-Spec Finding 3). `_record_path` selbst bleibt der reine,
+    # zustandslose Digest-/Natural-Namensbuilder (von vielen bestehenden
+    # Tests als reine Namensberechnung genutzt) -- NUR der Schreibzugriff
+    # wird mutationsbewusst.
+    return store.resolve_for_mutation(
+        _records_dir(run_dir), kind="save_correction_record", identity=(repair_key,),
+        natural_stem=repair_key, suffix=".json",
+    )
+
+
+def _record_filename_for_read(run_dir: str | Path, repair_key: str) -> str:
+    """REWORK r2 (ENAMETOOLONG-Fix 20261218, Befund 1 -- Kompat-Fenster
+    `(200, 255]` Byte): LESENDES Pendant zu `_record_filename`. Bevorzugt
+    den neuen bounded-Namen, faellt aber auf den ALTEN natuerlichen Namen
+    zurueck, wenn der bounded-Pfad (noch) nicht existiert, der natuerliche
+    Name jedoch <=255 Byte lang ist UND tatsaechlich existiert -- ein VOR
+    diesem Fix unter dem alten Schema erfolgreich geschriebener Datensatz
+    (moeglich fuer `natural_stem` zwischen 201 und 234 Byte, s. `store.
+    bounded_filename`s Budget-Begruendung: `_atomic_write_json`s Temp-Suffix
+    erlaubte bis 234 Byte natuerlichen Namen) wird dadurch GEFUNDEN statt
+    faelschlich als 'nicht vorhanden' behandelt (sonst Rundenzaehler-Reset/
+    doppelter Versand -- Verletzung der Invarianten 3/5 der Fix-Spec)."""
+    return store.resolve_for_read(
+        _records_dir(run_dir), kind="save_correction_record", identity=(repair_key,),
+        natural_stem=repair_key, suffix=".json",
+    ).name
+
+
+def _record_path_for_read(run_dir: str | Path, repair_key: str) -> Path:
+    return _records_dir(run_dir) / _record_filename_for_read(run_dir, repair_key)
 
 
 def load_record(run_dir: str | Path, repair_key: str) -> dict | None:
-    p = _record_path(run_dir, repair_key)
+    p = _record_path_for_read(run_dir, repair_key)
     if not p.exists():
         return None
     return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _write_record(run_dir: str | Path, repair_key: str, data: dict) -> None:
-    _atomic_write_json(_record_path(run_dir, repair_key), data)
+    _atomic_write_json(_record_path_for_write(run_dir, repair_key), data)
 
 
 #: R12-W74 (F02 Entwurfs-/Original-Bindung): Sentinel fuer "dieser optionale
@@ -2126,20 +2177,138 @@ def pursue_single_figure_correction(
 
 
 def _round_counter_path(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    # ENAMETOOLONG-Fix 20261218: `table_id__section_id` ist bei einem realen
+    # Fuenfertisch bis zu ~343 Byte lang (s. `store.bounded_filename`).
     d = _records_dir(run_dir) / "_group_rounds"
     d.mkdir(parents=True, exist_ok=True)
-    safe = f"{table_id}__{section_id}".replace("/", "_")
-    return d / f"{safe}.json"
+    filename = store.bounded_filename(
+        kind="group_round_counter", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".json",
+    )
+    return d / filename
+
+
+def _round_counter_path_for_write(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    # REWORK r4 (Finding 3): `resolve_for_mutation` statt `bounded_filename`
+    # direkt, NUR fuer den tatsaechlichen Schreibziel-Aufruf (`_next_round_
+    # no` unten) -- s. `_record_path_for_write`-Begruendung (identisches
+    # Muster: `_round_counter_path` selbst bleibt der reine Namensbuilder).
+    d = _records_dir(run_dir) / "_group_rounds"
+    d.mkdir(parents=True, exist_ok=True)
+    return store.resolve_for_mutation(
+        d, kind="group_round_counter", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".json",
+    )
+
+
+def _round_counter_path_for_read(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    """REWORK r2 (Befund 1, Kompat-Fenster) -- LESENDES Pendant zu
+    `_round_counter_path`, s. `_record_filename_for_read`-Docstring fuer
+    die volle Begruendung (identisches Fenster/Mechanismus, andere
+    Datensatzart)."""
+    d = _records_dir(run_dir) / "_group_rounds"
+    return store.resolve_for_read(
+        d, kind="group_round_counter", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".json",
+    )
+
+
+class CounterReadUnresolvedError(RuntimeError):
+    """NACHZUG r2 (F2, "FORGE und der Rundenzaehler"): der Zaehlerpfad
+    EXISTIERT (s. `_next_round_no`), ist aber nicht lesbar (I/O-Fehler/
+    defektes JSON) -- das ist KEIN Beleg fuer einen fehlenden Bestand und
+    darf NIE in den Erstanlagezweig (`round=1`) fallen, der einen bereits
+    bestehenden Zaehler stillschweigend ueberschreiben wuerde. Der Aufrufer
+    MUSS halten: kein weiterer Versuch, kein Grantverbrauch, kein
+    Rundenwechsel, kein Archivduplikat, kein Send -- Bytes bleiben
+    unveraendert, bis die Stoerung endet (dann liest der naechste Aufruf
+    den unveraenderten Zaehler wieder normal)."""
 
 
 def _next_round_no(run_dir: str | Path, table_id: str, section_id: str) -> int:
-    p = _round_counter_path(run_dir, table_id, section_id)
-    if p.exists():
-        data = json.loads(p.read_text(encoding="utf-8"))
-        n = int(data.get("round", 0)) + 1
-    else:
+    # REWORK r2 Befund 1: der READ (Peek-vor-Increment) nutzt den Kompat-
+    # Fenster-Fallback, damit ein VOR diesem Fix geschriebener Zaehler im
+    # Fenster `(200, 234]` Byte gefunden wird (kein Reset auf 1). Der WRITE
+    # (unten, `_atomic_write_json`) bleibt IMMER beim neuen bounded-Schema
+    # -- ab dem ersten Schreiben nach diesem Fix liest der naechste Aufruf
+    # den neuen Pfad direkt (bounded existiert dann bereits).
+    # NACHZUG r2 (F3, "fremd gebundener Zaehler" verschaerft): ein an diesem
+    # Pfad liegender, aber fremd gebundener Zaehler (Inhalt gehoert zu einer
+    # ANDEREN Identitaet) darf WEDER als eigener Stand weitergezaehlt werden
+    # (fremder Zaehler 49 faelschlich zu 50) NOCH stillschweigend mit einem
+    # frischen `round=1` UEBERSCHRIEBEN werden (das vorherige Verhalten --
+    # der fremde Bestand ging dabei VERLOREN, nur scheinbar "sicher", weil
+    # 50 nicht auftrat). Beides zerstoert fremde Daten auf Verdacht. Einzig
+    # zulaessig: der fremd gebundene Bestand bleibt BYTEGLEICH erhalten,
+    # der Aufrufer haelt kontrolliert (`CounterReadUnresolvedError`).
+    #
+    # NACHZUG r2 (F2): ein Lesefehler (OSError/UnicodeDecodeError/
+    # JSONDecodeError) an einem EXISTIERENDEN Zaehlerpfad ist etwas ANDERES
+    # als "existiert nicht" -- nur Letzteres darf bei 1 beginnen. Vorher
+    # fielen BEIDE Faelle in denselben `except -> candidate=None`-Zweig und
+    # landeten ununterscheidbar im Erstanlagezweig (belegt: ein EIO auf
+    # einen bereits bestehenden Zaehler lieferte faelschlich `round=1` und
+    # UEBERSCHRIEB den echten Stand). `CounterReadUnresolvedError` haelt
+    # stattdessen kontrolliert -- der Aufrufer (`pursue_group_save_
+    # correction`) faengt sie VOR jedem weiteren Seiteneffekt.
+    read_path = _round_counter_path_for_read(run_dir, table_id, section_id)
+    if not read_path.exists():
         n = 1
-    _atomic_write_json(p, {"table_id": table_id, "section_id": section_id, "round": n})
+    else:
+        try:
+            candidate = json.loads(read_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise CounterReadUnresolvedError(
+                f"Rundenzaehler fuer table_id={table_id!r}/section_id={section_id!r} existiert, "
+                f"ist aber nicht lesbar ({type(err).__name__}) -- kein Fallback auf Erstanlage "
+                f"(round=1), kein Weiterzaehlen auf Verdacht."
+            ) from err
+        if not isinstance(candidate, dict):
+            raise CounterReadUnresolvedError(
+                f"Rundenzaehler fuer table_id={table_id!r}/section_id={section_id!r} ist strukturell "
+                f"unlesbar (kein JSON-Objekt) -- kein Fallback auf Erstanlage, kein Ueberschreiben."
+            )
+        if candidate.get("table_id") == table_id and candidate.get("section_id") == section_id:
+            # NACHZUG r4 (01_REVIEW.md "FORGE nach dem Halt"): `int(candidate.
+            # get("round", 0))` akzeptierte bislang JEDEN Wert, der sich nach
+            # `int()` umwandeln liess -- ein fehlendes Feld (Default 0), ein
+            # Boolean (`True`/`False` sind in Python `int`-Subklassen), eine
+            # Bruchzahl (`int(1.9)==1`, stiller Datenverlust) oder `null`
+            # (`int(None)` wirft zwar, aber erst NACH dem Identitaetscheck,
+            # ununterscheidbar von jedem anderen Programmierfehler) wurden
+            # dadurch entweder STILL auf einen falschen Wert normalisiert
+            # oder liefen in eine nicht klassifizierte Exception. Genau wie
+            # ein Lesefehler ODER ein fremd gebundener Bestand (s. oben) ist
+            # ein strukturell unbrauchbarer Rundenwert KEIN Beleg fuer eine
+            # fehlende Erstanlage -- kein Reset auf 1, kein Ueberschreiben,
+            # kein Wiederverwenden, kein Weiterzaehlen; der Aufrufer haelt
+            # kontrolliert ueber dieselbe `CounterReadUnresolvedError`.
+            round_value = candidate.get("round")
+            if (
+                not isinstance(round_value, int)
+                or isinstance(round_value, bool)
+                or round_value < 1
+            ):
+                raise CounterReadUnresolvedError(
+                    f"Rundenzaehler fuer table_id={table_id!r}/section_id={section_id!r} traegt "
+                    f"einen unbrauchbaren Rundenwert ({round_value!r}) -- fehlend, boolesch, "
+                    f"gebrochen, null oder sonst unbrauchbar darf weder zurueckgesetzt noch "
+                    f"ueberschrieben, wiederverwendet oder weitergezaehlt werden; der Bestand "
+                    f"bleibt bytegleich erhalten."
+                )
+            n = round_value + 1
+        else:
+            raise CounterReadUnresolvedError(
+                f"Rundenzaehler-Pfad fuer table_id={table_id!r}/section_id={section_id!r} traegt "
+                f"einen fremd gebundenen Bestand (table_id={candidate.get('table_id')!r}/"
+                f"section_id={candidate.get('section_id')!r}) -- weder Weiterzaehlen des fremden "
+                f"Standes noch Ueberschreiben mit 1 ist zulaessig; der fremd gebundene Bestand "
+                f"bleibt bytegleich erhalten."
+            )
+    _atomic_write_json(
+        _round_counter_path_for_write(run_dir, table_id, section_id),
+        {"table_id": table_id, "section_id": section_id, "round": n},
+    )
     return n
 
 
@@ -2174,14 +2343,57 @@ def _next_round_no(run_dir: str | Path, table_id: str, section_id: str) -> int:
 
 
 def _open_round_path(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    # ENAMETOOLONG-Fix 20261218 (AKUTER BLOCKER): `table_id__section_id` ist
+    # bei einem realen Fuenfertisch bis zu ~348 Byte lang -- `has_open_
+    # group_round`s `Path.exists()`-Aufruf auf diesem Marker warf VOR dem
+    # Fix bereits VOR dem ersten GM-Send (s. `store.bounded_filename`).
     d = _records_dir(run_dir) / "_group_rounds"
     d.mkdir(parents=True, exist_ok=True)
-    safe = f"{table_id}__{section_id}".replace("/", "_")
-    return d / f"{safe}.open.json"
+    filename = store.bounded_filename(
+        kind="group_open_round", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".open.json",
+    )
+    return d / filename
+
+
+def _open_round_path_for_write(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    # REWORK r4 (Finding 3): `resolve_for_mutation` statt `bounded_filename`
+    # direkt, NUR fuer den tatsaechlichen Schreibziel-Aufruf (`_write_open_
+    # round` unten) -- s. `_record_path_for_write`-Begruendung (identisches
+    # Muster: `_open_round_path` selbst bleibt der reine Namensbuilder).
+    d = _records_dir(run_dir) / "_group_rounds"
+    d.mkdir(parents=True, exist_ok=True)
+    return store.resolve_for_mutation(
+        d, kind="group_open_round", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".open.json",
+    )
+
+
+def _open_round_path_for_read(run_dir: str | Path, table_id: str, section_id: str) -> Path:
+    """REWORK r2 (Befund 1, Kompat-Fenster, AKUTER BLOCKER-Lesepfad) --
+    LESENDES Pendant zu `_open_round_path`, s. `_record_filename_for_read`-
+    Docstring fuer die volle Begruendung (identisches Fenster/Mechanismus,
+    andere Datensatzart/Suffix).
+
+    NACHZUG r4 (01_REVIEW.md "Doppelbestand vor Auswahl und Versand",
+    marker_twins): `store.resolve_for_mutation` statt `resolve_for_read` --
+    beide Funktionen bevorzugen identisch den bounded- vor dem legacy-Pfad,
+    `resolve_for_mutation` wirft zusaetzlich `AmbiguousLegacyStateError`,
+    wenn BEIDE physischen Namen GLEICHZEITIG existieren, statt den bounded-
+    Treffer stillschweigend auszuwaehlen. Reiner Pfadaufloesungsaufruf ohne
+    Seiteneffekt (kein Write/Delete/Rename) -- fuer einen LESENDEN Aufrufer
+    identisch sicher nutzbar. Der Aufrufer (`_load_open_round`) laesst die
+    Ausnahme bewusst durchreichen, die jeweiligen Aufrufstellen entscheiden
+    kontrolliert (Hold statt stillschweigender Namenswahl)."""
+    d = _records_dir(run_dir) / "_group_rounds"
+    return store.resolve_for_mutation(
+        d, kind="group_open_round", identity=(table_id, section_id),
+        natural_stem=f"{table_id}__{section_id}", suffix=".open.json",
+    )
 
 
 def _load_open_round(run_dir: str | Path, table_id: str, section_id: str) -> dict | None:
-    p = _open_round_path(run_dir, table_id, section_id)
+    p = _open_round_path_for_read(run_dir, table_id, section_id)
     if not p.exists():
         return None
     return json.loads(p.read_text(encoding="utf-8"))
@@ -2207,7 +2419,7 @@ def _write_open_round(
     # `has_open_group_round` genau DIESE Bindung wiederherstellt, STATT den
     # beim Resume hereingereichten Default `False` zu uebernehmen (s.
     # `pursue_group_save_correction`s Eintritt).
-    _atomic_write_json(_open_round_path(run_dir, table_id, section_id), {
+    _atomic_write_json(_open_round_path_for_write(run_dir, table_id, section_id), {
         "table_id": table_id, "section_id": section_id, "round": round_no, "members": members,
         "expected_prev_ref_by_member": expected_prev_ref_by_member,
         "require_hq": require_hq,
@@ -2215,9 +2427,43 @@ def _write_open_round(
 
 
 def _clear_open_round(run_dir: str | Path, table_id: str, section_id: str) -> None:
-    p = _open_round_path(run_dir, table_id, section_id)
+    # REWORK r3 (Clear-Symmetrie, AKUTER-BLOCKER-Familie): `_load_open_round`/
+    # `has_open_group_round` lesen ueber `_open_round_path_for_read` und finden
+    # damit auch einen im Kompat-Fenster (200, 255] unter dem alten Schema
+    # natuerlich benannten Marker. Das Loeschen MUSS denselben Resolver nutzen
+    # (identisches Muster wie `table_admission.clear_table_stop`), sonst bliebe
+    # ein Alt-Marker liegen und `has_open_group_round` meldete nach dem Clear
+    # weiter `True` -- Lesen/Schreiben/Loeschen gemeinsam geloest.
+    #
+    # NACHZUG r2 (F3, `twins_marker`): `_clear_open_round` nutzt bewusst
+    # `_open_round_path_for_write` (= `resolve_for_mutation`), NICHT die
+    # reine Namensberechnung -- bei BEIDEN (bounded UND legacy-natuerlich)
+    # gleichzeitig existierenden Pfaden wirft `resolve_for_mutation`
+    # `AmbiguousLegacyStateError`, statt NUR den bounded-Treffer zu loeschen
+    # und den legacy-Zwilling unberuehrt (und beim naechsten Lesen wieder
+    # sichtbar) liegen zu lassen -- der Aufrufer haelt dann kontrolliert,
+    # OHNE eine der beiden Dateien anzufassen. NACHZUG r4: `_open_round_
+    # path_for_read` (s. dort) nutzt seit diesem Fix DIESELBE Aufloesung --
+    # ein widerspruechlicher Altbestand wird jetzt schon beim blossen Lesen
+    # erkannt, nicht erst beim Clear.
+    p = _open_round_path_for_write(run_dir, table_id, section_id)
     if p.exists():
         p.unlink()
+
+
+def _clear_open_round_best_effort(run_dir: str | Path, table_id: str, section_id: str) -> None:
+    """Hygiene-Wrapper um `_clear_open_round` fuer die Aufrufstellen in
+    `pursue_group_save_correction` -- der Marker ist dort IMMER reine
+    Nachlaufbereinigung (der eigentliche Zustand ist bereits anderswo
+    durabel entschieden: `mark_hold`, Betreiber-Stop, oder eine vollstaendig
+    geerntete Runde unmittelbar vor `store.complete_section`). Ein nicht
+    aufloesbarer Zwilling (`AmbiguousLegacyStateError`, s. `_clear_open_
+    round`) darf diese bereits getroffene Entscheidung NICHT zum Absturz
+    bringen -- beide Altbestaende bleiben dann einfach unberuehrt liegen."""
+    try:
+        _clear_open_round(run_dir, table_id, section_id)
+    except store.AmbiguousLegacyStateError:
+        pass
 
 
 def has_open_group_round(run_dir: str | Path, table_id: str, section_id: str) -> bool:
@@ -2232,8 +2478,21 @@ def has_open_group_round(run_dir: str | Path, table_id: str, section_id: str) ->
     Identitaets-/Slot-/Admissionspruefung bleiben ausschliesslich in
     `pursue_group_save_correction` (derselben Funktion, die diese Runde
     auch geschrieben hat); diese Funktion liefert NUR die blosse
-    Anwesenheit des Markers."""
-    return _load_open_round(run_dir, table_id, section_id) is not None
+    Anwesenheit des Markers.
+
+    NACHZUG r4 (01_REVIEW.md "Doppelbestand", marker_twins): ein wider-
+    spruechlicher Doppelbestand (`AmbiguousLegacyStateError`, s. `_open_
+    round_path_for_read`) ist KEIN "kein Marker" -- er ist GENAUSO ein
+    dauerhaft gebundener (wenn auch widerspruechlicher) Korrekturzustand,
+    der den normalen Spielweg sperren MUSS, statt stillschweigend einen
+    neuen Spielzug zuzulassen. `pursue_group_save_correction` liest denselben
+    Marker selbst erneut und haelt dort kontrolliert (kein Storyzug, kein
+    Send) -- diese Funktion muss dafuer NUR `True` liefern, nicht selbst
+    entscheiden."""
+    try:
+        return _load_open_round(run_dir, table_id, section_id) is not None
+    except store.AmbiguousLegacyStateError:
+        return True
 
 
 #: FIX2 (R4-Duo-Anschluss): Zustaende einer Gruppen-Korrektur, die eine noch
@@ -2247,6 +2506,7 @@ _OPEN_GROUP_CORRECTION_STATES = frozenset({
 
 def has_unfinished_group_round(
     run_dir: str | Path, table_id: str, section_id: str, max_attempts: int = MAX_ADDITIONAL_REQUESTS,
+    *, exhausted: bool | None = True,
 ) -> bool:
     """FIX2 (R4-Duo-Anschluss, 02-FRESH-MAIN-AUFTRAG.md "Reparatur 2:
     unerledigte Abschlussarbeit dauerhaft erkennen"): marker-UNABHAENGIGER,
@@ -2262,14 +2522,39 @@ def has_unfinished_group_round(
     attempts_used=3, danach 14 unnoetige GM-Zuege), sondern muss den
     idempotenten Abschluss-/Recoveryzweig fuehren.
 
-    BEWUSST eng auf ERSCHOEPFTE Datensaetze beschraenkt: ein offener, aber
-    noch NICHT erschoepfter Korrekturzustand mit verbleibendem Budget gehoert
-    entweder zum markergebundenen Resume (`has_open_group_round`) oder zu einem
-    regulaeren Korrekturzug/Folgespielzug mit verbleibendem Budget (z.B. die
-    Kompat-/Folgespiel-Faelle in `test_savecompat_*`, die nach erfolgreicher
-    Reparatur regulaer weiterspielen) -- fuer die darf hier KEIN HOLD erzwungen
-    werden. Reiner Lesezugriff (kein `mkdir`, keine Mutation); terminale
-    Zustaende (adopted/hold/aborted) zaehlen NICHT als offen."""
+    BEWUSST eng auf ERSCHOEPFTE Datensaetze beschraenkt (Default `require_
+    exhausted=True`): ein offener, aber noch NICHT erschoepfter Korrektur-
+    zustand mit verbleibendem Budget gehoert entweder zum markergebundenen
+    Resume (`has_open_group_round`) oder zu einem regulaeren Korrekturzug/
+    Folgespielzug mit verbleibendem Budget (z.B. die Kompat-/Folgespiel-
+    Faelle in `test_savecompat_*`, die nach erfolgreicher Reparatur regulaer
+    weiterspielen) -- fuer die darf hier KEIN HOLD erzwungen werden. Reiner
+    Lesezugriff (kein `mkdir`, keine Mutation); terminale Zustaende
+    (adopted/hold/aborted) zaehlen NICHT als offen.
+
+    NACHZUG r4 (01_REVIEW.md "FORGE nach dem Halt wieder in den Abschluss
+    fuehren"): `exhausted=False` (additiv, keyword-only, bestehende
+    Aufrufer -- Default bleibt `True` -- bleiben bytegleich) deckt ein
+    ENGERES, ANDERES Fenster ab: ein Mitgliedsrecord bleibt in einem
+    OFFENEN Zwischenzustand (`_OPEN_GROUP_CORRECTION_STATES`) mit noch
+    VERBLEIBENDEM (NICHT erschoepftem) Budget stehen, OHNE Marker, weil
+    `pursue_group_save_correction` den Marker der bereits durabel
+    verarbeiteten Runde geloescht hatte, BEVOR die naechste Rundennummer
+    fuer den Retry ermittelt werden konnte (`CounterReadUnresolvedError`
+    o.ae. zwischen Clear und dem naechsten `_write_open_round`). Dieses
+    Fenster kann -- anders als das erschoepfte Fenster -- innerhalb EINES
+    synchronen `pursue_group_save_correction`-Aufrufs nie nach aussen
+    sichtbar werden; es ist deshalb ausschliesslich bei einem NEUEN
+    Prozesseinstieg (Resume nach Crash/Prozesswechsel) ueberhaupt
+    beobachtbar -- GENAU der Ort, an dem `core/runtime.py` diesen Wert
+    verwendet. WICHTIG: `exhausted=False` verlangt EXPLIZIT `NICHT
+    erschoepft` -- ein bereits erschoepfter Datensatz (der regulaere
+    Kompat-/Best-effort-Weg der `test_savecompat_*`-Faelle, der nach
+    einer erfolgreichen Reparatur bewusst wieder ganz normal weiterspielt)
+    darf diesen engeren Zweig NICHT zusaetzlich auch noch auf Dauer
+    sperren -- das waere dieselbe Breitenregression, die der Docstring
+    oben fuer den Normalfall bereits ausschliesst, nur ueber den neuen
+    Parameter wieder hereingetragen."""
     records_dir = Path(run_dir) / "save_corrections"
     if not records_dir.is_dir():
         return False
@@ -2284,7 +2569,7 @@ def has_unfinished_group_round(
             and record.get("table_id") == table_id
             and record.get("section_id") == section_id
             and record.get("state") in _OPEN_GROUP_CORRECTION_STATES
-            and attempts_exhausted(record, max_attempts)
+            and (exhausted is None or attempts_exhausted(record, max_attempts) == exhausted)
         ):
             return True
     return False
@@ -2535,7 +2820,17 @@ def pursue_group_save_correction(
     # `require_hq=True` selbst herein (aktiver PRE-SEND-Eintritt), bleibt
     # dieser Block komplett unerreicht (`if not require_hq`).
     if not require_hq:
-        _bound_open_round = _load_open_round(run_dir, table.table_id, section_id)
+        # NACHZUG r4 (01_REVIEW.md "Doppelbestand", marker_twins): dies ist
+        # NUR ein optionaler Zusatz-Read (require_hq-Bindung uebernehmen) --
+        # die eigentliche Hold-Entscheidung bei einem widerspruechlichen
+        # Doppelbestand faellt UNTEN, im Hauptschleifen-Read (naechster
+        # `_load_open_round`-Aufruf). Hier reicht es, die Ambiguitaet
+        # defensiv zu tolerieren (keine Bindung uebernehmen), statt
+        # unkontrolliert abzustuerzen.
+        try:
+            _bound_open_round = _load_open_round(run_dir, table.table_id, section_id)
+        except store.AmbiguousLegacyStateError:
+            _bound_open_round = None
         if _bound_open_round is not None and _bound_open_round.get("require_hq"):
             require_hq = True
         else:
@@ -2550,7 +2845,21 @@ def pursue_group_save_correction(
                     break
 
     while not harvest_completion.success and harvest_completion.missing:
-        open_round = _load_open_round(run_dir, table.table_id, section_id)
+        # NACHZUG r4 (01_REVIEW.md "Doppelbestand vor Auswahl und Versand",
+        # marker_twins): ein widerspruechlicher Doppelbestand (bounded UND
+        # legacy-natuerlicher Marker gleichzeitig, `AmbiguousLegacyState
+        # Error`) darf NICHT durch eine stillschweigende Namenswahl verdeckt
+        # werden -- kontrollierter Halt, BEVOR irgendeine Auswahl, ein
+        # weiterer Versand oder eine Planbindung stattfindet. Beide Belege
+        # bleiben UNANGETASTET (kein `_clear_open_round`, kein Member-Write).
+        try:
+            open_round = _load_open_round(run_dir, table.table_id, section_id)
+        except store.AmbiguousLegacyStateError:
+            emit("save_correction_hold", {
+                "section_id": section_id, "table_id": table.table_id,
+                "reason": "group_open_round_ambiguous_legacy_state",
+            })
+            break
         candidates: list[dict] = []
 
         if open_round is not None:
@@ -2680,7 +2989,7 @@ def pursue_group_save_correction(
                         table.table_id, section_id, member["char_id"],
                     )
                     mark_hold(run_dir, member_repair_key, reason="unresolved_prior_round_outcome")
-                _clear_open_round(run_dir, table.table_id, section_id)
+                _clear_open_round_best_effort(run_dir, table.table_id, section_id)
                 emit("save_correction_hold", {
                     "section_id": section_id, "table_id": table.table_id,
                     "reason": "unresolved_prior_round_outcome",
@@ -3109,9 +3418,25 @@ def pursue_group_save_correction(
                     continue
                 break  # Budget fuer jedes noch fehlende Mitglied erschoepft -- ehrliches HOLD beim Aufrufer
 
+            # NACHZUG r2 (F2, "begin_attempt laeuft schon vor der Ermittlung
+            # der naechsten Rundennummer"): die Rundennummer wird jetzt VOR
+            # `begin_attempt` ermittelt UND auf Lesbarkeit geprueft -- vorher
+            # kostete ein Lesefehler am Zaehlerpfad bereits einen verbrauchten
+            # Versuch (Budget war schon weg, BEVOR die Rundennummer je stand),
+            # obwohl physisch NIE gesendet wurde. Ein unresolvbarer Zaehler
+            # haelt jetzt kontrolliert, BEVOR irgendein Attempt/Marker/Send
+            # fuer diese Runde angefasst wird (kein Budgetverbrauch, kein
+            # Rundenwechsel, kein Send auf unklarer Grundlage).
+            try:
+                round_no = _next_round_no(run_dir, table.table_id, section_id)
+            except CounterReadUnresolvedError:
+                emit("save_correction_hold", {
+                    "section_id": section_id, "table_id": table.table_id,
+                    "reason": "group_round_counter_unresolved",
+                })
+                break
             for c in candidates:
                 begin_attempt(run_dir, c["repair_key"], consume_fresh_resend_grant=c.get("fresh_resend_grant", False))
-            round_no = _next_round_no(run_dir, table.table_id, section_id)
             # Marker VOR dem Versand persistieren (Crash-Fenster "vor Send"
             # UND "nach Response vor Checkpoint" werden dadurch identisch
             # behandelt -- beide finden beim Neustart denselben offenen
@@ -3225,20 +3550,34 @@ def pursue_group_save_correction(
                 for c in grant_candidates:
                     _hold_fresh_resend_grant_exhausted(c["repair_key"], c["persona_key"])
                 if retry_candidates:
-                    new_round_no = _next_round_no(run_dir, table.table_id, section_id)
-                    _write_open_round(run_dir, table.table_id, section_id, new_round_no, [
-                        {"persona_key": c["persona_key"], "char_id": c["char_id"], "original_block": c["original_block"]}
-                        for c in retry_candidates
-                    ], expected_prev_ref_by_member=prev_ref_override, require_hq=require_hq)
+                    # NACHZUG r2 (F2): `_next_round_no` kann seit dem Fix
+                    # `CounterReadUnresolvedError` werfen -- die eigentliche
+                    # Kontingentpause (`reason`) ist die massgebliche Ursache
+                    # dieses Zweigs und MUSS unveraendert propagieren (s.
+                    # `raise ProviderQuotaPausedError` unten); ein zusaetzlich
+                    # unlesbarer Zaehler haelt die betroffenen Mitglieder nur
+                    # terminal, OHNE einen zweiten, unklassifizierten
+                    # Exceptiontyp an die Oberflaeche durchzureichen.
+                    try:
+                        new_round_no = _next_round_no(run_dir, table.table_id, section_id)
+                    except CounterReadUnresolvedError:
+                        for c in retry_candidates:
+                            mark_hold(run_dir, c["repair_key"], reason="group_round_counter_unresolved")
+                        _clear_open_round_best_effort(run_dir, table.table_id, section_id)
+                    else:
+                        _write_open_round(run_dir, table.table_id, section_id, new_round_no, [
+                            {"persona_key": c["persona_key"], "char_id": c["char_id"], "original_block": c["original_block"]}
+                            for c in retry_candidates
+                        ], expected_prev_ref_by_member=prev_ref_override, require_hq=require_hq)
                 else:
-                    _clear_open_round(run_dir, table.table_id, section_id)
+                    _clear_open_round_best_effort(run_dir, table.table_id, section_id)
                 emit("save_correction_hold", {
                     "section_id": section_id, "table_id": table.table_id, "reason": reason,
                 })
                 raise ProviderQuotaPausedError(reason[len("quota_paused:"):])
             for c in candidates:
                 mark_hold(run_dir, c["repair_key"], reason=reason)
-            _clear_open_round(run_dir, table.table_id, section_id)
+            _clear_open_round_best_effort(run_dir, table.table_id, section_id)
             emit("save_correction_hold", {
                 "section_id": section_id, "table_id": table.table_id, "reason": reason,
             })
@@ -3426,7 +3765,7 @@ def pursue_group_save_correction(
         # `complete_section` selbst faellt in dessen eigene, von W49 nicht
         # beruehrte Idempotenz-Garantie (Plan wird nur bei vollem Erfolg
         # gepinnt) -- kein neuer Transaktionskern noetig.
-        _clear_open_round(run_dir, table.table_id, section_id)
+        _clear_open_round_best_effort(run_dir, table.table_id, section_id)
 
         harvest_completion = store.complete_section(
             lobby, table, section_id, harvested, states_dir, today, harvest_validator, persona_state_store,

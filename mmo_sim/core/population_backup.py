@@ -57,6 +57,11 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+# REWORK r2 (ENAMETOOLONG-Fix 20261218, Befund 2): `_pathnames.py` ist ein
+# reines Leaf-Modul (nur `hashlib`/`json`) -- der Import hier verletzt die
+# bewusst vermiedene `store`-Importkante NICHT (s. `_table_status` unten).
+from ._pathnames import resolve_for_read
+
 SCHEMA_VERSION = "zr-population-backup/1"
 
 # Dateinamen/-muster, die NIE Teil einer Generation werden (transiente/OS-
@@ -1002,12 +1007,25 @@ def retry_population_backup(
 
 
 def _table_status(run_dir: Path, table_id: str) -> str | None:
-    """Liest `run_dir/tables/<table_id>.json["status"]` direkt (kein store-Import,
-    vermeidet eine Importkante). `None`, wenn Datei/Feld fehlt oder unlesbar."""
+    """Liest `run_dir/tables/<table_id>.json["status"]` direkt (kein store-
+    Import, vermeidet eine Importkante -- `resolve_for_read` kommt aus dem
+    schlanken Leaf-Modul `_pathnames.py`, s. dessen Docstring). `None`, wenn
+    Datei/Feld fehlt oder unlesbar.
+
+    REWORK r2 (Befund 2): `table_id` kann ueber `bounded_filename`s Digest-
+    Zweig auf einen anderen physischen Namen abbilden, wenn er >200 Byte
+    natuerlich lang ist (langer `lobby-`-komponierter `table_id`, s.
+    `_pathnames.table_json_name`-Docstring) -- `resolve_for_read` liefert
+    denselben Namen wie `Table._path`/`Table.load` (`store.py`), inkl.
+    Kompat-Fenster-Fallback auf einen bereits VOR diesem Fix unter dem
+    alten Schema geschriebenen Tisch."""
     if not isinstance(table_id, str) or not table_id or "/" in table_id or "\\" in table_id \
             or table_id in (".", "..") or "\x00" in table_id:
         return None
-    data = _read_json_or_none(Path(run_dir) / "tables" / f"{table_id}.json")
+    table_path = resolve_for_read(
+        Path(run_dir) / "tables", kind="table", identity=(table_id,), natural_stem=table_id, suffix=".json",
+    )
+    data = _read_json_or_none(table_path)
     if data is None:
         return None
     status = data.get("status")
@@ -1029,8 +1047,20 @@ def section_completion_consistent(run_dir: Path, table_id: str, section_id: str)
     STORE 1844-1851); ein Absturz dazwischen hinterlaesst einen Finalmarker ohne
     konsistenten Abschluss. Eine Rekonstruktion/ein Backup darf daraus KEINE gute
     Generation ableiten. Unbeteiligte offene Tische bleiben davon unberuehrt."""
+    # REWORK r3 (C): byte-gleich zu `store._completion_final_path` -- inkl.
+    # des `suffix="__final.json"`-Schwanzes (NICHT `natural_stem=f"{...}
+    # __final"`+`suffix=".json"`), sonst wuerde ein digest-benannter Final-
+    # Marker (section_id >200 Byte) hier einen ANDEREN physischen Namen
+    # ergeben als `store.py` tatsaechlich schreibt (gleicher Digest-Hash,
+    # aber abweichender Suffix-Schwanz -- s. Report). `resolve_for_read`
+    # kommt aus dem bereits importierten Leaf-Modul `_pathnames.py` (KEIN
+    # `store`-Import, dieselbe Importkante wie bei `_table_status` oben
+    # respektiert).
     run_dir = Path(run_dir)
-    final_path = run_dir / "completion" / f"{_safe_component(section_id)}__final.json"
+    final_path = resolve_for_read(
+        run_dir / "completion", kind="completion_final", identity=(section_id,),
+        natural_stem=section_id, suffix="__final.json",
+    )
     if not final_path.is_file():
         return False
     final = _read_json_or_none(final_path)
