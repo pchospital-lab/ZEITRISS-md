@@ -53,8 +53,22 @@ def _raw_archive_dir(run_dir: str | Path) -> Path:
 
 
 def _raw_archive_path(run_dir: str | Path, repair_key: str) -> Path:
-    safe = repair_key.replace("/", "_")
-    return _raw_archive_dir(run_dir) / f"{safe}.json"
+    # ENAMETOOLONG-Fix 20261218: `archive_raw_response` wird vom
+    # Gruppenpfad (`save_correction.pursue_group_save_correction`) MIT dem
+    # langen group-`repair_key` aufgerufen (belegt: `save_correction.py`
+    # ruft `archive_raw_response` innerhalb dieser Funktion auf) -- ohne
+    # Laengenbegrenzung waere das der naechste Halt NACH dem ersten Send.
+    # REWORK r3 (Lesen/Schreiben kompatibel, append-only-kohaerent): der
+    # Builder selbst resolved -- bei leerem Zustand liefert `resolve_for_read`
+    # den bounded Digest-Namen (neue Tische schreiben Digest), fuer einen im
+    # Kompat-Fenster (200, 255] VOR diesem Fix natuerlich benannten Alt-Stand
+    # liefert er diesen Alt-Pfad. Read-modify-write (`read_raw_archive` ->
+    # append -> `_atomic_write_json`) laeuft dadurch auf GENAU EINE Datei --
+    # kein Aufspalten des append-only-Archivs auf zwei Namen.
+    return store.resolve_for_read(
+        _raw_archive_dir(run_dir), kind="save_correction_raw_archive",
+        identity=(repair_key,), natural_stem=repair_key, suffix=".json",
+    )
 
 
 def read_raw_archive(run_dir: str | Path, repair_key: str) -> list[dict]:
@@ -98,8 +112,23 @@ def archive_raw_response(
 
 
 def _compat_export_dir(run_dir: str | Path, repair_key: str) -> Path:
-    safe = repair_key.replace("/", "_")
-    d = Path(run_dir) / "save_compat" / safe
+    # ENAMETOOLONG-Fix 20261218: zusaetzlich zu `_raw_archive_path`/
+    # `_compat_load_record_path` (von der Fix-Spec explizit genannt) ist
+    # dieses Verzeichnis GENAUSO mit dem langen group-`repair_key`
+    # erreichbar -- `_write_compat_export_on_exhaustion` ruft `build_and_
+    # write_compat_export` innerhalb von `pursue_group_save_correction`
+    # (belegt per Codelesen: `save_correction.py` Erschoepfungszweig).
+    # REWORK r3 (Lesen/Schreiben kompatibel): `resolve_for_read` mit
+    # `suffix=""` findet ein VOR diesem Fix natuerlich benanntes
+    # Versionsverzeichnis im Kompat-Fenster (200, 255] -- sonst zeigten
+    # Writer (`build_and_write_compat_export`) und Leser (`latest_compat_
+    # export`) nach dem Fix auf ein leeres Digest-Verzeichnis und die
+    # frueheren Versionsdateien waeren unauffindbar. Neue Tische erhalten
+    # weiterhin den bounded Digest-Namen (leerer Zustand -> bounded).
+    d = store.resolve_for_read(
+        Path(run_dir) / "save_compat", kind="compat_export_dir",
+        identity=(repair_key,), natural_stem=repair_key, suffix="",
+    )
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -164,8 +193,19 @@ def _compat_load_records_dir(run_dir: str | Path) -> Path:
 
 
 def _compat_load_record_path(run_dir: str | Path, repair_key: str) -> Path:
-    safe = repair_key.replace("/", "_")
-    return _compat_load_records_dir(run_dir) / f"{safe}.json"
+    # ENAMETOOLONG-Fix 20261218: `attempt_compat_load` wird vom TUI mit dem
+    # `repair_key` aus dem zuvor exportierten Umschlag aufgerufen (`ui/
+    # tui.py` liest `envelope["repair_key"]` zurueck) -- bei einem
+    # Gruppenabschluss-Export ist das derselbe lange group-`repair_key`.
+    # REWORK r3 (Lesen/Schreiben kompatibel): Builder resolved, damit
+    # `load_or_init_compat_load_record`/`_write_compat_load_record` auch
+    # einen im Kompat-Fenster (200, 255] VOR diesem Fix natuerlich benannten
+    # Ladedatensatz wiederfinden und fortschreiben (gleiche Datei, kein
+    # doppelt gezaehlter Loadversuch). Leerer Zustand -> bounded Digest.
+    return store.resolve_for_read(
+        _compat_load_records_dir(run_dir), kind="compat_load_record",
+        identity=(repair_key,), natural_stem=repair_key, suffix=".json",
+    )
 
 
 def load_or_init_compat_load_record(run_dir: str | Path, repair_key: str) -> dict:

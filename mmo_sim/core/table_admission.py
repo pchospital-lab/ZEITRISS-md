@@ -40,6 +40,7 @@ from pathlib import Path
 from .admission import (
     _atomic_write_json,
     _table_stop_path,
+    _table_stop_path_for_read,
     read_table_stop,
     try_commit_table_decision,
 )
@@ -462,12 +463,18 @@ def request_table_stop(
             "Die Identitaetsbindung (bind_section) muss VOR dem Stop vorliegen."
         )
     already, _ = read_table_stop(run_dir, table_id)
-    path = _table_stop_path(Path(run_dir), table_id)
     if already:
+        # REWORK r3 (A): der Lesezugriff MUSS denselben (ggf. legacy-)
+        # Pfad treffen, den `read_table_stop` soeben bereits gefunden hat
+        # -- sonst wuerde hier faelschlich auf dem (noch nicht existenten)
+        # bounded-Pfad gelesen, waehrend `already=True` von einem Legacy-
+        # Fund im Kompat-Fenster stammt.
+        read_path = _table_stop_path_for_read(Path(run_dir), table_id)
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(read_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             pass
+    path = _table_stop_path(Path(run_dir), table_id)
     # ZR-BETREIBER R2 F2 (2026-11-04): um den gemeinsamen atomaren Entscheid-
     # Slot konkurrieren, BEVOR der Gate-Stop geschrieben wird. Gewinnt der Stop,
     # verliert die erstmalige Abschlussbindung (`store.complete_section`) und
@@ -499,7 +506,11 @@ def clear_table_stop(run_dir: str | Path, *, table_id: str) -> bool:
     Freigabe/Tests -- der normale Abbruchpfad ruft dies NIE (ein Betreiber-
     Stop ist durabel, s. `request_table_stop`). `True`, wenn eine Datei
     entfernt wurde."""
-    path = _table_stop_path(Path(run_dir), table_id)
+    # REWORK r3 (A): `resolve_for_read` findet auch einen im Kompat-Fenster
+    # unter dem alten Schema geschriebenen Stop -- ein kontrollierter Test-/
+    # Freigabe-Cleanup soll den TATSAECHLICH vorhandenen Stop entfernen
+    # koennen, nicht nur den (ggf. nicht existenten) bounded-Pfad.
+    path = _table_stop_path_for_read(Path(run_dir), table_id)
     if path.exists():
         path.unlink()
         return True

@@ -67,8 +67,20 @@ class HarvestValidator(Protocol):
     def validate_identity(self, state: dict, persona_key: str, expected_id: str) -> bool: ...
 
 
-def _safe_component(value: str) -> str:
-    return value.replace("/", "_")
+# ────────────── Laengensicherer Dateiname (ENAMETOOLONG-Fix 20261218) ──────
+#
+# REWORK r2: die Benamungslogik (`bounded_filename`/`resolve_for_read`/
+# `table_json_name`) lebt jetzt im Leaf-Modul `_pathnames.py` (nur
+# `hashlib`/`json`, keine schweren Deps) -- `population_backup.py` kann sie
+# dadurch importieren, OHNE die dort bewusst vermiedene `store`-Importkante
+# zu verletzen (s. `_pathnames.py`-Moduldocstring). `store.py` re-exportiert
+# unveraendert, bestehender Aufrufcode (`store.bounded_filename(...)`,
+# `save_correction.py`/`save_compatibility.py`/`recovery_ops.py`) bleibt
+# bytegleich funktionsfaehig.
+from ._pathnames import (  # noqa: E402
+    _NATURAL_NAME_MAX_BYTES, AmbiguousLegacyStateError, _safe_component, bounded_filename,
+    legacy_natural_filename, resolve_for_mutation, resolve_for_read, table_json_name,
+)
 
 
 # ── Chrononaut-Locks: gemeinsamer, dateibasierter Speicher ──────────────────
@@ -295,9 +307,46 @@ class Table:
 
     @property
     def _path(self) -> Path:
-        return self.run_dir / "tables" / f"{self.table_id}.json"
+        # REWORK r2 Befund 2: `table_id` wird u.a. in `core.lobby_flow.py`
+        # als `"lobby-" + "-".join(sorted(members))` komponiert (kann
+        # Member-Namen enthalten) -- dieselbe Ueberlaengen-Klasse wie
+        # table_id/section_id/repair_key anderswo. `persist()` schreibt
+        # OHNE Temp-Suffix direkt per `write_text` (Limit 255, kein
+        # `_atomic_write_json`) -- GENAU deshalb MUSS auch dieser Writer
+        # auf dem neuen bounded-Schema bleiben (`table_json_name`), sonst
+        # wirft `persist()` bei einem langen `table_id` sofort ENAMETOOLONG.
+        #
+        # REWORK r4 (Finding 3): `resolve_for_mutation` statt `table_json_
+        # name` direkt -- fuer eine Identitaet im Kompat-Fenster `(200,255]`
+        # Byte mit bereits bestehendem Alt-Tisch (natuerlicher Name) wird
+        # GENAU dieser fortgeschrieben, statt einen ZWEITEN lebenden Tisch
+        # unter dem neuen Digest-Namen anzulegen (sonst zwei `tables/*.json`
+        # fuer dieselbe `table_id`, Scans/`persist()` sehen nur noch einen).
+        # Fuer jede kurze `table_id` (die weit ueberwiegende Mehrheit) ist
+        # der Legacy-Name bytegleich dem bounded-Namen -- unveraendertes
+        # Verhalten.
+        return resolve_for_mutation(
+            self.run_dir / "tables", kind="table", identity=(self.table_id,),
+            natural_stem=self.table_id, suffix=".json",
+        )
 
     def persist(self) -> None:
+        # REWORK r4 (Finding 3, Grenzfall): eine bereits bestehende Datei an
+        # diesem Pfad, die zu einer ANDEREN `table_id` gehoert (kurze ID ==
+        # Stamm/Digest eines fremden langen Tisches, s. Fix-Spec), darf
+        # NIEMALS ueberschrieben werden -- kein Ueberschreiben eines fremden
+        # Tisches ohne echte SHA-Kollision.
+        path = self._path
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing = None
+            if isinstance(existing, dict) and existing.get("table_id") not in (None, self.table_id):
+                raise ValueError(
+                    f"Tischdatei {path} gehoert bereits zu table_id={existing.get('table_id')!r} "
+                    f"-- kein Ueberschreiben eines fremden Tisches durch {self.table_id!r}."
+                )
         payload = {
             "table_id": self.table_id,
             "leader": self.leader,
@@ -308,12 +357,30 @@ class Table:
             "operator_meta": self.operator_meta,
             "status": self.status,
         }
-        self._path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls, run_dir: str | Path, table_id: str) -> "Table":
+        # REWORK r2 Befund 1+2: bevorzugt den neuen bounded-Namen, faellt
+        # aber auf den ALTEN natuerlichen Namen zurueck, falls ein VOR
+        # diesem Fix unter dem alten Schema geschriebener Tisch im
+        # Kompat-Fenster `(200, 255]` Byte existiert (`persist()` schrieb
+        # OHNE Temp-Suffix, Altlimit dort real 255, nicht 234).
         run_dir = Path(run_dir)
-        data = json.loads((run_dir / "tables" / f"{table_id}.json").read_text(encoding="utf-8"))
+        tables_dir = run_dir / "tables"
+        path = resolve_for_read(
+            tables_dir, kind="table", identity=(table_id,), natural_stem=table_id, suffix=".json",
+        )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # REWORK r4 (Finding 3, Grenzfall): die gefundene Datei muss zur
+        # ANGEFRAGTEN `table_id` gehoeren -- ein kurzer `table_id`, der
+        # zufaellig dem Digest-Stamm eines ANDEREN, langen Tisches
+        # entspricht, darf NIE dessen Inhalt als eigenen Tisch zurueckliefern.
+        if data.get("table_id") != table_id:
+            raise ValueError(
+                f"Tischdatei {path} gehoert zu table_id={data.get('table_id')!r}, "
+                f"nicht zu angefragtem {table_id!r} -- kein fremder Tisch wird geliefert."
+            )
         return cls(
             table_id=data["table_id"], leader=data["leader"], members=data["members"],
             chrononaut_ids=data["chrononaut_ids"], run_dir=run_dir,
@@ -406,7 +473,16 @@ def create_table_from_offer_log(
     generation = 1
     while True:
         candidate_id = base_table_id if generation == 1 else f"{base_table_id}__{generation}"
-        candidate_path = lobby.run_dir / "tables" / f"{candidate_id}.json"
+        # REWORK r2 Befund 1+2: derselbe bounded-oder-Legacy-Lesefallback
+        # wie `Table.load` -- ein langer `candidate_id` darf diese Pruefung
+        # nicht mit ENAMETOOLONG abbrechen, und ein VOR diesem Fix im
+        # Kompat-Fenster geschriebener Alttisch muss weiterhin als
+        # "existiert bereits" erkannt werden (sonst wuerde eine neue
+        # Generation faelschlich ueber einen bereits offenen Tisch gelegt).
+        candidate_path = resolve_for_read(
+            lobby.run_dir / "tables", kind="table", identity=(candidate_id,),
+            natural_stem=candidate_id, suffix=".json",
+        )
         if not candidate_path.exists():
             table_id = candidate_id
             break
@@ -1156,16 +1232,85 @@ class CompletionResult:
     reason: str
 
 
+# REWORK r3 (B): `section_id = f"{table_id}-section"` (`ui/tui.py:3257`) --
+# dieselbe Ueberlaengen-Klasse wie `table_id` selbst (belegt bereits in r1/r2,
+# CASE: 172 Byte). `chrononaut_id` ist strukturell kurz (Figurenname/-kuerzel),
+# wird aber trotzdem ueber denselben Helfer entschaerft (Konsistenz).
 def _completion_guard_path(run_dir: Path, chrononaut_id: str, section_id: str) -> Path:
-    return run_dir / "completion" / f"{_safe_component(chrononaut_id)}__{_safe_component(section_id)}.json"
+    filename = bounded_filename(
+        kind="completion_guard", identity=(chrononaut_id, section_id),
+        natural_stem=f"{chrononaut_id}__{section_id}", suffix=".json",
+    )
+    return run_dir / "completion" / filename
 
 
+def _completion_guard_path_for_read(run_dir: Path, chrononaut_id: str, section_id: str) -> Path:
+    return resolve_for_read(
+        run_dir / "completion", kind="completion_guard", identity=(chrononaut_id, section_id),
+        natural_stem=f"{chrononaut_id}__{section_id}", suffix=".json",
+    )
+
+
+# REWORK r3 (B, Nachbesserung): `suffix` traegt bewusst den VOLLEN
+# `__plan.json`/`__final.json`-Schwanz (NICHT nur `.json`) -- mehrere
+# bestehende Funktionen entdecken Plaene/Finals per `completion_dir.glob(
+# "*__plan.json")`/`glob("*__final.json")` (s. `_open_completion_order_for_
+# table`/`_member_bound_by_open_order` unten, `_table_has_final`,
+# `sections_played_by_participant`, `population_backup.reconstruct_missing_
+# backup_tasks`). Ein Digest-Name OHNE diesen Schwanz (z.B. `completion_
+# plan-<hash>.json`) wuerde von KEINEM dieser Globs gefunden -- der
+# gesamte Discovery-Mechanismus bliebe fuer lange section_ids blind. Mit
+# `suffix="__plan.json"` endet auch der Digest-Zweig auf `...__plan.json`
+# (`completion_plan-<hash>__plan.json`) und bleibt damit glob-sichtbar.
+# Der NATUERLICHE (kurze) Name bleibt dabei UNVERAENDERT bytegleich, da
+# `natural_stem=section_id` + `suffix="__plan.json"` exakt dieselbe
+# Verkettung wie vorher ergibt.
 def _completion_plan_path(run_dir: Path, section_id: str) -> Path:
-    return run_dir / "completion" / f"{_safe_component(section_id)}__plan.json"
+    filename = bounded_filename(
+        kind="completion_plan", identity=(section_id,),
+        natural_stem=section_id, suffix="__plan.json",
+    )
+    return run_dir / "completion" / filename
+
+
+def _completion_plan_path_for_read(run_dir: Path, section_id: str) -> Path:
+    return resolve_for_read(
+        run_dir / "completion", kind="completion_plan", identity=(section_id,),
+        natural_stem=section_id, suffix="__plan.json",
+    )
 
 
 def _completion_final_path(run_dir: Path, section_id: str) -> Path:
-    return run_dir / "completion" / f"{_safe_component(section_id)}__final.json"
+    filename = bounded_filename(
+        kind="completion_final", identity=(section_id,),
+        natural_stem=section_id, suffix="__final.json",
+    )
+    return run_dir / "completion" / filename
+
+
+def _completion_final_path_for_read(run_dir: Path, section_id: str) -> Path:
+    return resolve_for_read(
+        run_dir / "completion", kind="completion_final", identity=(section_id,),
+        natural_stem=section_id, suffix="__final.json",
+    )
+
+
+def _plan_section_id_from_payload_or_filename(p: Path, data: dict) -> str:
+    """REWORK r3 (B): der Plan-Payload traegt bislang KEIN `section_id`-Feld
+    (`complete_section`s `plan_data` hatte nur `table_id`/`members`) -- die
+    Discovery-Funktionen unten leiteten `section_id` deshalb bisher IMMER
+    aus dem Dateinamen ab (`p.name[: -len('__plan.json')]`). Fuer einen
+    DIGEST-benannten Plan (section_id >200 Byte) ist der Dateiname aber NICHT
+    mehr der section_id -- `complete_section` schreibt `section_id` jetzt
+    ADDITIV mit in den Plan (s. dort), diese Funktion bevorzugt das. Ein
+    Altplan (vor diesem Fix, zwangslaeufig NATUERLICH benannt -- `plan_path.
+    write_text` ohne Temp-Suffix, Altlimit real 255 Byte) hat dieses Feld
+    noch nicht; der Dateiname-Fallback bleibt fuer ihn weiterhin korrekt
+    (natuerlicher Name == section_id, keine Migration noetig)."""
+    section_id = data.get("section_id")
+    if isinstance(section_id, str) and section_id:
+        return section_id
+    return p.name[: -len("__plan.json")]
 
 
 def _open_completion_order_for_table(
@@ -1175,16 +1320,28 @@ def _open_completion_order_for_table(
     if not completion_dir.exists():
         return None
     for p in completion_dir.glob("*__plan.json"):
-        section_id = p.name[: -len("__plan.json")]
-        if exclude_section_id is not None and section_id == exclude_section_id:
-            continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        # NACHZUG r4 (01_REVIEW.md "SIBYLLE", completion_damaged_plan):
+        # ungueltiges UTF-8 in einem gepinnten Plan ist GENAUSO unlesbar wie
+        # kaputtes JSON oder ein OS-Fehler -- dieser Entry-Gate-Aufrufer
+        # (`core/runtime.py`s allererster Wiedereinstiegscheck) lief vorher
+        # roh bis zum Aufrufer durch, statt den betroffenen Plan wie jeden
+        # anderen unlesbaren Plan einfach zu uebergehen.
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             continue
         if data.get("table_id") != table_id:
             continue
-        if not _completion_final_path(run_dir, section_id).exists():
+        # REWORK r3 (B): section_id jetzt bevorzugt aus dem Payload (s.
+        # `_plan_section_id_from_payload_or_filename`) -- der Ausschluss-
+        # Vergleich wandert deshalb HINTER den Read (vorher: reine
+        # Dateinamen-Kurzschluss-Pruefung VOR dem Read; funktional
+        # unveraendert fuer jeden lesbaren Plan, nur die Reihenfolge
+        # verschiebt sich um einen -- ohnehin bereits erfolgenden -- Read).
+        section_id = _plan_section_id_from_payload_or_filename(p, data)
+        if exclude_section_id is not None and section_id == exclude_section_id:
+            continue
+        if not _completion_final_path_for_read(run_dir, section_id).exists():
             return section_id
     return None
 
@@ -1205,18 +1362,57 @@ def has_final_record(run_dir: str | Path, table_id: str) -> bool:
     return _table_has_final(run_dir, table_id)
 
 
+def resolve_gm_session_history_dir(run_dir: str | Path, table_id: str) -> Path:
+    """NACHZUG r4 (01_REVIEW.md "Doppelbestand vor Auswahl und Versand",
+    history_discard_gate): gemeinsame Historienentscheidung fuer einen GM-
+    Sitzungsordner, GENAU wie `adapters.gm_owui.GmOwuiTransport.__init__`
+    sie bereits (korrekt) trifft -- `ui/tui.py`s `_discard_unplayed_solo_
+    eligible` UND `recovery_ops._discard_recovery_new_section_work_present`
+    nutzten bislang die reine `resolve_for_read`-Praeferenz (bounded VOR
+    legacy, allein nach Verzeichnis-EXISTENZ, nicht nach tatsaechlicher
+    Historie): ein leerer, nachtraeglich angelegter Digest-Ordner neben
+    einem einzigen echten legacy-natuerlichen Historienordner (Kompat-
+    Fenster um 200/201 Byte) lieferte dadurch faelschlich den LEEREN
+    Ordner -- die vorhandene Historie wurde NIE gesehen, ein 'beweisbar
+    unbenutzter' Solo-Abschnitt durfte dadurch verworfen werden, obwohl
+    bereits echte Arbeit vorlag.
+
+    Bindet stattdessen an die tatsaechlich VORHANDENE `sl_history.jsonl`:
+    bevorzugt den bounded-Ordner, WENN er echte Historie traegt; sonst den
+    legacy-Ordner, WENN ER sie traegt; traegt BEIDES Historie (ein bereits
+    eingetretener Widerspruch), haelt `AmbiguousLegacyStateError` statt
+    eine Seite stillschweigend zu bevorzugen. Fehlt beides (echter neuer
+    Tisch), liefert diese Funktion wie bisher den bounded-Pfad."""
+    run_dir = Path(run_dir)
+    bounded_name = bounded_filename(
+        kind="gm_session_dir", identity=(table_id,), natural_stem=table_id, suffix="",
+    )
+    bounded_dir = run_dir / "gm_sessions" / bounded_name
+    legacy_name = legacy_natural_filename(natural_stem=table_id, suffix="")
+    candidate_dirs = [bounded_dir]
+    if legacy_name != bounded_name and len(legacy_name.encode("utf-8")) <= 255:
+        candidate_dirs.append(run_dir / "gm_sessions" / legacy_name)
+    history_dirs = [d for d in candidate_dirs if (d / "sl_history.jsonl").exists()]
+    if len(history_dirs) > 1:
+        raise AmbiguousLegacyStateError(history_dirs[0], history_dirs[1])
+    return history_dirs[0] if history_dirs else bounded_dir
+
+
 def _member_bound_by_open_order(run_dir: str | Path, chrononaut_id: str) -> bool:
     run_dir = Path(run_dir)
     completion_dir = run_dir / "completion"
     if not completion_dir.exists():
         return False
     for p in completion_dir.glob("*__plan.json"):
-        section_id = p.name[: -len("__plan.json")]
-        if _completion_final_path(run_dir, section_id).exists():
-            continue
         try:
             plan_data = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
+            continue
+        # REWORK r3 (B): section_id bevorzugt aus dem Payload (s.
+        # `_plan_section_id_from_payload_or_filename`), der Read erfolgt
+        # deshalb jetzt VOR der Final-Pruefung (die den section_id braucht).
+        section_id = _plan_section_id_from_payload_or_filename(p, plan_data)
+        if _completion_final_path_for_read(run_dir, section_id).exists():
             continue
         table_id = plan_data.get("table_id")
         if not table_id:
@@ -2055,8 +2251,61 @@ def _pending_valid_cache_dir(run_dir: str | Path) -> Path:
 
 
 def _pending_valid_cache_path(run_dir: str | Path, table_id: str, section_id: str, char_id: str) -> Path:
-    safe = f"{table_id}__{section_id}__{char_id}".replace("/", "_")
-    return _pending_valid_cache_dir(run_dir) / f"{safe}.json"
+    # ENAMETOOLONG-Fix 20261218: bei einem realen Fuenfertisch ist
+    # `table_id__section_id__char_id` bis zu ~367 Byte lang (s.
+    # `bounded_filename`-Docstring oben) -- `.replace("/", "_")` allein
+    # entschaerft nur Separatoren, begrenzt aber NICHT die Laenge.
+    filename = bounded_filename(
+        kind="pending_valid_cache", identity=(table_id, section_id, char_id),
+        natural_stem=f"{table_id}__{section_id}__{char_id}", suffix=".json",
+    )
+    return _pending_valid_cache_dir(run_dir) / filename
+
+
+def _pending_valid_cache_path_for_write(
+    run_dir: str | Path, table_id: str, section_id: str, char_id: str,
+) -> Path:
+    # REWORK r4 (Finding 3): `resolve_for_mutation` statt `bounded_filename`
+    # direkt, NUR fuer den tatsaechlichen Schreibziel-Aufruf (`_store_
+    # pending_valid_block` unten) -- ein bereits bestehender natuerlicher
+    # Alt-Cache im Kompat-Fenster `(200, 255]` wird fortgeschrieben statt
+    # dupliziert (Fix-Spec Finding 3). `_pending_valid_cache_path` selbst
+    # bleibt der reine, zustandslose Namensbuilder (von bestehenden Tests
+    # als reine Namensberechnung genutzt).
+    return resolve_for_mutation(
+        _pending_valid_cache_dir(run_dir), kind="pending_valid_cache",
+        identity=(table_id, section_id, char_id),
+        natural_stem=f"{table_id}__{section_id}__{char_id}", suffix=".json",
+    )
+
+
+def _pending_valid_cache_path_for_read(
+    run_dir: str | Path, table_id: str, section_id: str, char_id: str,
+) -> Path:
+    # REWORK r3 (Familie #4 Pending-Valid-Cache, Lesen/Loeschen kompatibel):
+    # der Writer oben schreibt fuer eine Identitaet > 200 Byte einen
+    # Digest-Namen. Ein Tisch im Kompat-Fenster (200, 255] Byte, dessen
+    # Cache-Datei VOR diesem Fix noch unter dem natuerlichen Namen entstand,
+    # wuerde vom Digest-Pfad nicht gefunden -- `resolve_for_read` findet den
+    # Alt-Namen und haelt Lesen/Loeschen damit symmetrisch zum Schreiben
+    # (identisches Muster wie `_completion_guard_path_for_read` /
+    # `save_correction._open_round_path_for_read`).
+    #
+    # NACHZUG r4 (01_REVIEW.md "Doppelbestand vor Auswahl und Versand",
+    # cache_twins): `resolve_for_mutation` statt `resolve_for_read` --
+    # beide bevorzugen identisch den bounded- vor dem legacy-Pfad,
+    # `resolve_for_mutation` wirft zusaetzlich `AmbiguousLegacyStateError`,
+    # wenn BEIDE physischen Namen GLEICHZEITIG existieren, statt den
+    # bounded-Treffer (Digest) stillschweigend als "die" Fassung auszuwaehlen.
+    # Reiner Pfadaufloesungsaufruf ohne Seiteneffekt -- fuer einen lesenden
+    # Aufrufer identisch sicher nutzbar. Der Aufrufer (`_load_pending_valid_
+    # block`) laesst die Ausnahme durchreichen, `complete_section` haelt
+    # kontrolliert VOR jeder Auswahl/Planbindung/Veroeffentlichung.
+    return resolve_for_mutation(
+        _pending_valid_cache_dir(run_dir), kind="pending_valid_cache",
+        identity=(table_id, section_id, char_id),
+        natural_stem=f"{table_id}__{section_id}__{char_id}", suffix=".json",
+    )
 
 
 def _load_pending_valid_block(
@@ -2094,7 +2343,7 @@ def _load_pending_valid_block(
     blindes Vertrauen auf die zufaellig passende Dateiposition -- analog
     zur bestehenden Marker-/Memberrecord-Identitaetspruefung in
     `save_correction.pursue_group_save_correction`)."""
-    p = _pending_valid_cache_path(run_dir, table_id, section_id, char_id)
+    p = _pending_valid_cache_path_for_read(run_dir, table_id, section_id, char_id)
     if not p.exists():
         return None
     try:
@@ -2118,7 +2367,7 @@ def _store_pending_valid_block(
     Seiten-Cache, ruehrt `save_corrections/<repair_key>.json` (den
     tatsaechlichen Korrekturdatensatz, von `core.save_correction` verwaltet)
     NICHT an und wird von diesem Modul selbst nie gelesen/interpretiert."""
-    p = _pending_valid_cache_path(run_dir, table_id, section_id, char_id)
+    p = _pending_valid_cache_path_for_write(run_dir, table_id, section_id, char_id)
     p.write_text(
         json.dumps(
             {"table_id": table_id, "section_id": section_id, "char_id": char_id, "block": block},
@@ -2132,8 +2381,19 @@ def _clear_pending_valid_block(run_dir: str | Path, table_id: str, section_id: s
     """Hygiene-Gegenstueck: geschrieben, sobald `section_id` fuer `table_id`
     tatsaechlich einen Plan pinnt (danach uebernimmt der gepinnte Plan die
     alleinige Autoritaet, s. `complete_section`s `plan_path.exists()`-Zweig
-    -- dieser Cache wird fuer diese `section_id` nie wieder gelesen)."""
-    p = _pending_valid_cache_path(run_dir, table_id, section_id, char_id)
+    -- dieser Cache wird fuer diese `section_id` nie wieder gelesen).
+
+    NACHZUG r2 (F3, `twins_cache`): nutzt `_pending_valid_cache_path_for_
+    write` (= `resolve_for_mutation`) statt der reinen `_for_read`-Variante
+    -- liegen fuer dieselbe Identitaet GLEICHZEITIG ein bounded- UND ein
+    legacy-natuerlicher Cache vor, loeschte die vorherige `_for_read`-
+    basierte Aufloesung NUR den bevorzugten (bounded) Treffer, der Alt-
+    bestand blieb unberuehrt liegen und wurde beim naechsten Lesen wieder
+    sichtbar ("nach '2' erscheint wieder '1'"). `resolve_for_mutation`
+    wirft stattdessen `AmbiguousLegacyStateError` -- der Aufrufer (`complete_
+    section`) haelt dann kontrolliert, OHNE eine der beiden Dateien
+    anzufassen (s. dort)."""
+    p = _pending_valid_cache_path_for_write(run_dir, table_id, section_id, char_id)
     if p.exists():
         p.unlink()
 
@@ -2184,6 +2444,163 @@ def _validate_harvest(
             continue
         identity_states[pk] = state
     return missing, identity_states, best_effort_applied
+
+
+def _completion_guard_is_consistent(
+    run_dir: Path, guard_path: Path, *, table_id: str, section_id: str,
+    persona_key: str, chrononaut_id: str,
+    published_ref: dict | None = None, plan_entry: dict | None = None,
+) -> bool:
+    """REWORK r4 (Finding 2, Prioritaet 1 -- SIBYLLE-Falscherfolg): eine
+    vorhandene Guard-Datei darf einen Write NUR ueberspringen (`_resume_and_
+    harvest` unten) bzw. Finalisierung/Lock-Release NUR erlauben
+    (`finalize_section_after_reflection` unten), wenn sie NACHWEISLICH zu
+    GENAU dieser Identitaet gehoert UND in sich konsistent ist (Status,
+    gespeicherte Version, Hash, urspruengliche Referenzen) -- eine fremd-
+    gebundene, leere oder unlesbare Datei an diesem Pfad ist KEIN Beleg fuer
+    einen tatsaechlichen frueheren Abschluss dieses Mitglieds (belegt durch
+    `offline/BEOBACHTUNG.json`: ein fremder/leerer Guard liess den Lauf
+    bisher trotzdem `completion_success`/`closed` melden, obwohl SIBYLLE nie
+    neu publiziert wurde).
+
+    Prueft: Identitaetsfelder (`table_id`/`section_id`/`chrononaut_id`/
+    `persona_key`/`status=="completed"`), UND dass die referenzierte
+    Versions-/Current-Save-Datei tatsaechlich existiert UND ihr Inhalt zum
+    gespeicherten `save_sha256` passt -- eine reine Existenzpruefung des
+    Guards allein (die bisherige, fehlerhafte Pruefung) wird hier NICHT
+    wiederholt.
+
+    NACHZUG r2 (F1, Finding 2-Rest -- SIBYLLE-Falscherfolg bleibt moeglich,
+    wenn NUR der Guard selbst konsistent aussieht): drei zusaetzliche
+    Haertungen, additiv/OPTIONAL (Default `None` -- der bestehende Aufruf
+    aus `finalize_section_after_reflection`s rein defensiver, dokumentiert
+    nie-im-Produktpfad-erreichbarer Vorbedingungspruefung bleibt dadurch
+    bytegleich unveraendert, da er beide neuen Parameter nicht angibt):
+
+      1. Ein gleichzeitig bestehender bounded- UND legacy-natuerlicher Pfad
+         fuer GENAU diese Guard-Identitaet (`chrononaut_id`/`section_id`)
+         ist ein unaufgeloester Widerspruch -- `guard_path` (von
+         `_completion_guard_path_for_read` geliefert) wuerde den bounded-
+         Pfad still bevorzugen und den Zwilling NIE melden. Diese reine
+         Pfadberechnung (kein Write) deckt genau das auf.
+      2. `published_ref` (wenn angegeben) ist der GERADE FRISCH geladene
+         `identity_states[pk].get(_CURRENT_SAVE_REF_FIELD)`-Stand (der
+         tatsaechlich AKTUELL veroeffentlichte Verweis) -- er MUSS exakt
+         der vom Guard referenzierten Version entsprechen (`run_id`+`seq`
+         aus `save_path`). Ohne diese Pruefung genuegte ein unveraendert
+         konsistenter Guard, OBWOHL der veroeffentlichte `current_save_
+         version` zwischenzeitlich extern auf eine AELTERE Generation
+         zurueckgesetzt wurde (H5 allein haertet nur den Direktpfad, nicht
+         den tatsaechlich massgeblichen Ladeverweis).
+      3. `plan_entry` (wenn angegeben) ist der gepinnte Plan-Eintrag dieses
+         Mitglieds (`members_plan[pk]`) -- sein `"save"`-Feld MUSS dem
+         Inhalt der vom Guard referenzierten Version entsprechen. Ohne
+         diese Pruefung koennte ein NACH dem Pinnen inhaltlich veraenderter
+         Plan (gleiche Identitaet, andere Save-Generation) unbemerkt
+         bleiben, weil der Guard selbst unveraendert auf die ECHTE,
+         korrekte Version zeigt.
+
+    NACHZUG r3 (Vera-NO-GO F1-Rest -- `published_ref=None` machte den Guard
+    wieder blind): Haertung 2 oben griff nur, wenn `published_ref` angegeben
+    war (`if published_ref is not None:`). Ein Aufrufer im Resume-Kontext
+    uebergibt aber IMMER `plan_entry` (non-None, `members_plan[pk]`), waehrend
+    `published_ref` ein reines `identity_states[pk].get(_CURRENT_SAVE_REF_
+    FIELD)` ist -- fehlt/wurde geloescht das Feld im Live-State, ist das
+    Ergebnis `None`, OBWOHL eine echte Completion dieses Feld IMMER setzt
+    (s. Schreibpfad oben, `state[_CURRENT_SAVE_REF_FIELD] = ...` vor dem
+    Guard-Write). Dieses `None` war bisher ununterscheidbar von "Aufrufer
+    will bewusst keine Bindung" (Finalize-Pfad, der `plan_entry` NIE
+    uebergibt) und liess die Pruefung wieder auf Identitaet+Hash allein
+    zurueckfallen -- exakt der v1-Fallback, den diese Funktion schliessen
+    soll. Analog zu `_current_save_version_path_or_raise` (fehlende Ref BEI
+    vorhandener Publikationsspur ist dort `CurrentSaveUnavailableError`,
+    NICHT `None`/Skip): ist `plan_entry` angegeben (Resume-Kontext) UND
+    `published_ref` ist `None`, ist das ein ungeklaerter Widerspruch
+    (Completed-Guard ohne Live-Ref) -- `False`, KEIN Blind-Fallback. Der
+    Finalize-Pfad (`plan_entry=None`) ist davon unberuehrt, da dort
+    `published_ref=None` weiterhin "keine Bindung angefordert" bedeutet.
+
+    Jede dieser Pruefungen liefert bei Widerspruch `False` (kontrollierter
+    Halt beim Aufrufer, s. dort) -- KEIN Auto-Reset, KEIN Ueberschreiben,
+    Bytes bleiben unveraendert."""
+    try:
+        resolve_for_mutation(
+            run_dir / "completion", kind="completion_guard", identity=(chrononaut_id, section_id),
+            natural_stem=f"{chrononaut_id}__{section_id}", suffix=".json",
+        )
+    except AmbiguousLegacyStateError:
+        return False
+    try:
+        data = json.loads(guard_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if (
+        data.get("table_id") != table_id
+        or data.get("section_id") != section_id
+        or data.get("chrononaut_id") != chrononaut_id
+        or data.get("persona_key") != persona_key
+        or data.get("status") != "completed"
+    ):
+        return False
+    save_path = data.get("save_path")
+    current_save_path = data.get("current_save_path")
+    save_sha256 = data.get("save_sha256")
+    if not isinstance(save_path, str) or not isinstance(current_save_path, str) or not isinstance(save_sha256, str):
+        return False
+    try:
+        version_bytes = (run_dir / save_path).read_bytes()
+        (run_dir / current_save_path).stat()
+    except OSError:
+        return False
+    actual_sha256 = hashlib.sha256(version_bytes).hexdigest()
+    if actual_sha256 != save_sha256:
+        return False
+    if plan_entry is not None and published_ref is None:
+        # NACHZUG r3 (F1-Rest): Resume-Kontext (plan_entry uebergeben), aber
+        # keine Live-Referenz -- ungeklaerter Widerspruch (eine echte
+        # Completion setzt die Referenz immer VOR dem Guard-Write), kein
+        # Blind-Fallback auf Identitaet+Hash allein.
+        return False
+    if published_ref is not None:
+        try:
+            guard_seq = int(Path(save_path).stem)
+        except ValueError:
+            return False
+        # NACHZUG r4 (01_REVIEW.md "SIBYLLE vor dem Ueberspringen und vor der
+        # Freigabe", Guard-Vergleich): `published_ref != {...}` allein nutzt
+        # Pythons `==`, bei dem `2.0 == 2` gilt -- ein durch `float`-Drift
+        # (JSON-Rundung, externer Schreibfehler) auf `2.0` statt `2` gesetztes
+        # `seq` haette die Identitaetspruefung bislang stillschweigend
+        # bestanden. Derselbe Vertrag wie der strikte Leader (echter `int`,
+        # kein `bool`) wird hier ZUERST erzwungen, bevor der eigentliche
+        # Wertevergleich ueberhaupt stattfindet.
+        published_seq = published_ref.get("seq") if isinstance(published_ref, dict) else None
+        if not isinstance(published_seq, int) or isinstance(published_seq, bool):
+            return False
+        if published_ref != {"run_id": _run_id(run_dir), "seq": guard_seq}:
+            return False
+        # NACHZUG r4 (01_REVIEW.md "SIBYLLE", "erwartete Pfade"): `save_path`/
+        # `current_save_path` muessen GENAU den kanonischen Pfaden fuer
+        # DIESE Person/Sequenznummer entsprechen -- ein gleich benannter
+        # Pfad an ANDERER Stelle (z.B. eine Sicherungskopie) mit zufaellig
+        # korrektem Hash ist KEIN Beleg fuer den tatsaechlich aktiven,
+        # kanonischen Stand. Der strikte Leader (`load_current_save_or_
+        # raise`) liest ausschliesslich den kanonischen Pfad -- ein Guard,
+        # der auf eine Kopie verweist, darf diesen Vertrag nicht umgehen.
+        expected_save_path = f"current_saves/{persona_key}__versions/{guard_seq:04d}.json"
+        expected_current_save_path = f"current_saves/{persona_key}.json"
+        if save_path != expected_save_path or current_save_path != expected_current_save_path:
+            return False
+    if plan_entry is not None:
+        try:
+            actual_save = json.loads(version_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if plan_entry.get("save") != actual_save:
+            return False
+    return True
 
 
 def _resume_and_harvest(
@@ -2238,13 +2655,65 @@ def _resume_and_harvest(
         cid = table.chrononaut_ids[pk]
         guard_path = guard_paths[pk]
         if guard_path.exists():
-            continue
+            if _completion_guard_is_consistent(
+                run_dir, guard_path, table_id=table.table_id, section_id=section_id,
+                persona_key=pk, chrononaut_id=cid,
+                published_ref=identity_states[pk].get(_CURRENT_SAVE_REF_FIELD),
+                plan_entry=members_plan[pk],
+            ):
+                continue
+            # REWORK r4 (Finding 2): eine vorhandene, aber unlesbare/leere/
+            # widerspruechliche/fremd gebundene Guard-Datei ist KEIN Beleg
+            # fuer einen echten Vorabschluss dieses Mitglieds -- der Write
+            # wird HIER NICHT faelschlich uebersprungen, aber auch NICHT
+            # stillschweigend ueberschrieben (kein Send/Ernte-Fortsetzung
+            # auf widerspruechlicher Grundlage). Haltend: kein falscher
+            # Erfolg, kein Lockverlust (kein Finalize/Release erreicht,
+            # `missing=[]` loest KEINE teure GM-Nachforderung aus), kein
+            # Ueberschreiben eines evtl. echten neueren Standes.
+            return CompletionResult(
+                success=False, already_completed=False, written=written_any,
+                members_completed=[], missing=[],
+                reason=(
+                    f"vorhandene Abschluss-Guard-Datei fuer {pk!r} (chrononaut_id={cid!r}, "
+                    f"section_id={section_id!r}) ist unlesbar/leer/widerspruechlich oder "
+                    f"fremd gebunden -- kein Beleg fuer einen echten Vorabschluss dieses "
+                    f"Mitglieds. Abschnitt bleibt haltend (kein falscher Erfolg, kein "
+                    f"Lockverlust, kein Ueberschreiben, kein neuer Send)."
+                ),
+            )
 
         round_no = members_plan[pk]["round_no"]
         blk = pinned_harvest[pk]
 
         expected_prev_ref = members_plan[pk].get("expected_prev_ref")
         actual_prev_ref = identity_states[pk].get(_CURRENT_SAVE_REF_FIELD)
+        # NACHZUG r5 (01_REVIEW.md "float_no_guard"): `expected_prev_ref !=
+        # actual_prev_ref` nutzt Pythons `==`, bei dem `2.0 == 2` gilt -- ein
+        # durch Float-Drift (JSON-Rundung, externer Schreibfehler) auf
+        # `2.0` statt `2` gesetztes `seq` in der tatsaechlich bereits
+        # veroeffentlichten Referenz liesse den Vergleich faelschlich
+        # "keine Abweichung" melden und in den FRISCHEN Schreibzweig unten
+        # fallen (erneute Veroeffentlichung/Reflexion einer Generation, die
+        # bereits existiert). Die bereits veroeffentlichte Generation wird
+        # deshalb VOR jeder Uebernahme strikt gegen den erwarteten Typ
+        # geprueft (derselbe Vertrag wie der strikte Leader `load_current_
+        # save_or_raise`/`_current_save_version_path_or_raise`, echter
+        # `int`, kein `bool`, kein `int()`-Coerce) -- bei einer ungueltigen
+        # Referenz sofortiger HOLD, OHNE weiteren Schreibfortschritt oder
+        # Versand, alle Locks bleiben gehalten.
+        if isinstance(actual_prev_ref, dict):
+            actual_prev_seq = actual_prev_ref.get("seq")
+            if not isinstance(actual_prev_seq, int) or isinstance(actual_prev_seq, bool):
+                return CompletionResult(
+                    success=False, already_completed=False, written=written_any,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"veroeffentlichte Vorgaengergeneration fuer {pk!r} hat eine ungueltige "
+                        f"Sequenzform -- Abschnitt bleibt haltend (kein Ueberschreiben, kein "
+                        f"weiterer Schreibfortschritt, kein erneuter Versand)."
+                    ),
+                )
         if expected_prev_ref != actual_prev_ref:
             referenced = load_current_save(run_dir, pk, persona_state_store, states_dir=states_dir)
             if referenced != blk:
@@ -2308,6 +2777,7 @@ def _resume_and_harvest(
 
 def finalize_section_after_reflection(
     lobby: Lobby, table: Table, section_id: str,
+    *, persona_state_store: "PersonaStateStore | None" = None, states_dir: str | Path | None = None,
 ) -> CompletionResult:
     """A3/D5 (PLAN-CRITIC-ABSCHLUSS.md BLOCKER, WEGKARTE §6): PHASE 2 der
     Abschluss-Autoritaet -- wird vom Aufrufer NUR aufgerufen, wenn PHASE 1
@@ -2327,40 +2797,225 @@ def finalize_section_after_reflection(
     `best_effort_members`) -- KEIN Fake-DONE, der best-effort-Abschluss
     bleibt auch im geschriebenen Final sichtbar. Ein ganz normaler Abschluss
     (kein Mitglied best-effort) schreibt GENAU dieselbe `__final.json`-Form
-    wie vor diesem Fix (keine neuen Schluessel)."""
+    wie vor diesem Fix (keine neuen Schluessel).
+
+    NACHZUG r4 (01_REVIEW.md "SIBYLLE vor dem Ueberspringen und vor der
+    Freigabe pruefen"): `persona_state_store`/`states_dir` additiv/
+    keyword-only, Default `None` -- JEDER bestehende Aufrufer ohne diese
+    Argumente bleibt bytegleich. Werden sie mitgegeben (der einzige echte
+    Produktionsaufrufer, `core/runtime.py:SectionRuntime.run_full_section`),
+    prueft diese Funktion unmittelbar VOR dem ersten Lock-Release/`__final`-
+    Write ein zweites Mal denselben vollen Vertrag wie der strikte Leader
+    (`_completion_guard_is_consistent` MIT `published_ref`/`plan_entry`,
+    nicht nur die reine Existenz-/Selbstkonsistenzpruefung von oben) -- ein
+    zwischen Phase 1 und dieser Freigabe extern veraenderter/widerspruech-
+    licher Live-Stand haelt kontrolliert, OHNE Erfolgsevent, Final oder
+    Lockverlust."""
+    # REWORK r3 (B): durchgehend die `_for_read`-Varianten -- jeder dieser
+    # drei Pfade wird hier NUR gelesen (Idempotenz-/Validierungscheck); der
+    # einzige Write unten (`final_path.write_text`) erfolgt ausschliesslich
+    # im 'noch nicht final'-Zweig, in dem `resolve_for_read` wegen der
+    # vorab bereits gepruefeten Abwesenheit ohnehin den bounded-Pfad liefert
+    # (Fallback-auf-bounded-Verhalten von `resolve_for_read`, s. Report) --
+    # schreibende UND lesende Seite bleiben dadurch garantiert konsistent.
     run_dir = lobby.run_dir
-    final_path = _completion_final_path(run_dir, section_id)
+    final_path = _completion_final_path_for_read(run_dir, section_id)
     if final_path.exists():
+        # REWORK r4 (Finding 2): eine vorhandene Final-Datei an diesem Pfad
+        # muss NACHWEISLICH zu GENAU diesem Tisch/dieser section_id gehoeren,
+        # bevor sie als "bereits abgeschlossen" durchgeht -- unlesbar/leer/
+        # fremd gebunden ist KEIN Beleg fuer einen echten Vorabschluss
+        # (identisches Prinzip wie `complete_section`s eigene `final_path`-
+        # Pruefung weiter oben). Bei Mismatch faellt dieser Zweig durch und
+        # die normale Guard-/Finalize-Pruefung unten greift unveraendert.
+        #
+        # NACHZUG r2 (F1, Analogon zu `complete_section`s `final_no_members_
+        # core`-Fix): eine leere/fehlende Mitgliederliste ist KEIN Beleg,
+        # WER abgeschlossen hat -- `table.members` darf hier nicht als
+        # Ersatz fabriziert werden (kontrollierter Halt statt Fake-Erfolg).
+        try:
+            final_data = json.loads(final_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            final_data = None
+        final_members = final_data.get("members") if isinstance(final_data, dict) else None
+        if (
+            isinstance(final_data, dict)
+            and final_data.get("table_id") == table.table_id
+            and final_data.get("section_id") == section_id
+            and isinstance(final_members, list)
+            and final_members
+            # NACHZUG r4 (01_REVIEW.md "SIBYLLE", Analogon zu `complete_
+            # section`s `completion_final_partial`-Fix): eine nichtleere,
+            # aber zu den aktuellen Tischmitgliedern NICHT passende Liste
+            # ist GENAUSO wenig ein Beleg fuer einen echten Vorabschluss
+            # wie eine leere -- GENAU die aktuellen Tischmitglieder, nicht
+            # irgendeine nichtleere Teilmenge.
+            and set(final_members) == set(table.members)
+        ):
+            return CompletionResult(
+                success=True, already_completed=True, written=False,
+                members_completed=list(final_members), missing=[],
+                reason="section_id bereits final abgeschlossen (idempotent) — kein zweiter Write.",
+            )
         return CompletionResult(
-            success=True, already_completed=True, written=False,
-            members_completed=list(table.members), missing=[],
-            reason="section_id bereits final abgeschlossen (idempotent) — kein zweiter Write.",
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=(
+                f"finalize_section_after_reflection: vorhandene Final-Datei fuer section_id "
+                f"{section_id!r} ist unlesbar/leer/ohne verwertbare Mitgliederliste oder gehoert "
+                f"zu einem anderen Tisch -- kein Beleg fuer einen echten Vorabschluss, kein "
+                f"falscher Erfolg, Lock bleibt gehalten."
+            ),
         )
     guard_paths = {
-        pk: _completion_guard_path(run_dir, table.chrononaut_ids[pk], section_id)
+        pk: _completion_guard_path_for_read(run_dir, table.chrononaut_ids[pk], section_id)
         for pk in table.members
     }
-    missing_guards = [pk for pk, p in guard_paths.items() if not p.exists()]
+    missing_guards = [
+        pk for pk, p in guard_paths.items()
+        if not p.exists() or not _completion_guard_is_consistent(
+            run_dir, p, table_id=table.table_id, section_id=section_id,
+            persona_key=pk, chrononaut_id=table.chrononaut_ids[pk],
+        )
+    ]
     if missing_guards:
+        # REWORK r4 (Finding 2): "fehlend" schliesst jetzt eine vorhandene,
+        # aber unlesbare/leere/widerspruechliche/fremd gebundene Guard-
+        # Datei mit ein -- vor Abschluss/Freigabe (Lock-Release/`__final`/
+        # `closed`) muss GENAU dieselbe Konsistenzpruefung wie vor dem
+        # Write-Skip (`_resume_and_harvest`) gelten. In der normalen
+        # Produktkette (`complete_section` -> `_resume_and_harvest` IMMER
+        # unmittelbar vor diesem Aufruf) ist das bereits durch den Fix dort
+        # ausgeschlossen -- dieser Pfad bleibt ein interner Aufrufer-Fehler.
+        #
+        # NACHZUG r5 (01_REVIEW.md "late_version"): ein nach Phase 1 SPAET
+        # veraenderter Versionsinhalt (Guard-Hash passt nicht mehr zur
+        # aktuellen Versionsdatei) macht genau diese Inkonsistenz wahr --
+        # im Produktpfad (`persona_state_store` mitgegeben, der einzige
+        # echte Aufrufer `core/runtime.py:SectionRuntime.run_full_section`)
+        # ist das KEIN interner Programmierfehler, sondern ein erkannter
+        # spaeter Versionskonflikt, der kontrolliert als HOLD zurueckgegeben
+        # wird (Locks bleiben gehalten, kein `__final`, kein Erfolgsevent).
+        # Der dokumentierte interne Fehlgebrauch OHNE `persona_state_store`
+        # bleibt unveraendert ein `ValueError` (kein Nutzerpfad).
+        if persona_state_store is not None:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"finalize_section_after_reflection: Abschluss-Guard fuer {missing_guards} ist "
+                    f"gegen den tatsaechlich veroeffentlichten Stand nicht mehr widerspruchsfrei "
+                    f"(spaet veraenderter Versionsinhalt) -- kein Erfolgsevent, kein Final, kein "
+                    f"Lockverlust, kein Ueberschreiben."
+                ),
+            )
         raise ValueError(
             f"finalize_section_after_reflection: PHASE 1 (Ernte) fuer section_id {section_id!r} "
-            f"ist nicht vollstaendig -- fehlende Guard-Dateien fuer {missing_guards} "
-            f"(interner Aufrufer-Fehler, kein Nutzerpfad)."
+            f"ist nicht vollstaendig/konsistent -- fehlende oder widerspruechliche Guard-Dateien "
+            f"fuer {missing_guards} (interner Aufrufer-Fehler, kein Nutzerpfad)."
         )
+    # NACHZUG r2 (F1, "ein nach Phase 1 geleerter Plan hindert die
+    # Freigabe nicht"): Phase 1 (`complete_section`) pinnt `__plan.json`
+    # VOR jedem Guard-Write -- der Plan ist deshalb GENAUSO Teil der
+    # Phase-1-Konsistenzgrundlage wie die Guards selbst. Diese Pruefung
+    # laeuft jetzt VOR dem Lock-Release (vorher gab Phase 2 Locks frei,
+    # BEVOR der Plan ueberhaupt gelesen wurde): ein nach Phase 1 extern
+    # geleertes/beschaedigtes/fremd gebundenes `__plan.json` haelt hier
+    # kontrolliert (kein Lock-Release, kein `__final`-Write), STATT den
+    # Abschnitt auf widerspruechlicher Grundlage freizugeben.
+    plan_path = _completion_plan_path_for_read(run_dir, section_id)
+    try:
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.exists() else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        plan_data = None
+    # NACHZUG r4 (01_REVIEW.md "SIBYLLE", completion_late_section): der
+    # Vergleich pruefte bislang NUR `table_id` -- ein waehrend der Pflicht-
+    # Reflexion extern auf eine ANDERE `section_id` umgebundener Plan
+    # (gleicher Tisch) bestand diese Pruefung deshalb unveraendert, obwohl
+    # der Plan nicht mehr zu DIESER Section gehoert. `section_id` ist
+    # GENAUSO Teil der Plan-Identitaet wie `table_id` -- ein komplett
+    # FEHLENDES Feld (Altplan von VOR diesem Feld, s. `mode=="legacy"`)
+    # bleibt dabei unveraendert zulaessig, NUR ein explizit ANDERER Wert
+    # ist ein Widerspruch.
+    if (
+        not isinstance(plan_data, dict)
+        or plan_data.get("table_id") != table.table_id
+        or plan_data.get("section_id") not in (None, section_id)
+    ):
+        return CompletionResult(
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=(
+                f"finalize_section_after_reflection: der Phase-1-Abschluss-Auftrag (__plan.json) "
+                f"fuer section_id {section_id!r} ist nicht mehr lesbar/konsistent -- kein "
+                f"Lock-Release, kein Final-Write auf widerspruechlicher Grundlage."
+            ),
+        )
+    # NACHZUG r4 (01_REVIEW.md "SIBYLLE vor dem Ueberspringen und vor der
+    # Freigabe pruefen"): unmittelbar VOR der ersten tatsaechlichen
+    # Freigabe (Lock-Release/`__final`-Write unten) denselben VOLLEN
+    # Vertrag wie beim strikten Laden ein zweites Mal pruefen -- die
+    # `missing_guards`-Pruefung oben deckt nur Identitaet + eigenen Hash
+    # des Guards ab, NICHT, ob der Guard noch zum TATSAECHLICH aktuell
+    # veroeffentlichten Stand (`published_ref`) und zum gepinnten Plan-
+    # eintrag (`plan_entry`, Vorgaengerbindung + Save-Inhalt) passt. Ohne
+    # `persona_state_store` (bestehende Aufrufer, s. Docstring) bleibt
+    # dieser Block wirkungslos.
+    if persona_state_store is not None:
+        for pk in table.members:
+            cid = table.chrononaut_ids[pk]
+            guard_path = guard_paths[pk]
+            try:
+                live_state = persona_state_store.load_state(pk, states_dir=states_dir)
+            except FileNotFoundError:
+                live_state = None
+            published_ref = (
+                live_state.get(_CURRENT_SAVE_REF_FIELD) if isinstance(live_state, dict) else None
+            )
+            plan_entry = (plan_data.get("members") or {}).get(pk)
+            # NACHZUG r5 (01_REVIEW.md "late_member"/"late_member_and_ref"):
+            # `_completion_guard_is_consistent` behandelt ein fehlendes
+            # `plan_entry` bzw. `published_ref` je fuer sich als "keine
+            # Bindung angefordert" (Default-Semantik fuer Aufrufer, die den
+            # Parameter bewusst weglassen) -- hier IST die Bindung aber
+            # IMMER angefordert (Produktpfad), ein tatsaechlich fehlender
+            # Planeintrag oder eine fehlende veroeffentlichte Referenz fuer
+            # ein Tischmitglied darf die Pruefung NICHT faelschlich
+            # uebersprungen werden lassen, nur weil die jeweils ANDERE
+            # Seite (noch) vorhanden ist.
+            if plan_entry is None or published_ref is None:
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"finalize_section_after_reflection: fuer {pk!r} (chrononaut_id={cid!r}, "
+                        f"section_id={section_id!r}) fehlt der gepinnte Planeintrag oder die "
+                        f"tatsaechlich veroeffentlichte Referenz -- die Bindungspruefung kann "
+                        f"nicht uebersprungen werden, kein Erfolgsevent, kein Final, kein "
+                        f"Lockverlust."
+                    ),
+                )
+            if not _completion_guard_is_consistent(
+                run_dir, guard_path, table_id=table.table_id, section_id=section_id,
+                persona_key=pk, chrononaut_id=cid,
+                published_ref=published_ref, plan_entry=plan_entry,
+            ):
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"finalize_section_after_reflection: Abschluss-Guard fuer {pk!r} "
+                        f"(chrononaut_id={cid!r}, section_id={section_id!r}) ist gegen den "
+                        f"tatsaechlich veroeffentlichten Stand/Plan nicht mehr widerspruchsfrei -- "
+                        f"kein Erfolgsevent, kein Final, kein Lockverlust, kein Ueberschreiben."
+                    ),
+                )
     for pk in table.members:
         lobby.release_chrononaut(table.chrononaut_ids[pk], table.table_id)
-    best_effort_members: list[str] = []
-    plan_path = _completion_plan_path(run_dir, section_id)
-    if plan_path.exists():
-        try:
-            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            plan_data = {}
-        if plan_data.get("table_id") == table.table_id:
-            best_effort_members = [
-                pk for pk, entry in (plan_data.get("members") or {}).items()
-                if isinstance(entry, dict) and entry.get("best_effort")
-            ]
+    best_effort_members = [
+        pk for pk, entry in (plan_data.get("members") or {}).items()
+        if isinstance(entry, dict) and entry.get("best_effort")
+    ]
     final_payload: dict = {
         "section_id": section_id, "table_id": table.table_id,
         "members": list(table.members),
@@ -2508,28 +3163,64 @@ def complete_section(
             ),
         )
 
+    # REWORK r3 (B): `_for_read`-Varianten durchgehend -- s. Begruendung in
+    # `finalize_section_after_reflection` oben (identisches read-dann-
+    # eventuell-write-Muster, `resolve_for_read` liefert bei Abwesenheit
+    # automatisch den bounded-Pfad fuer den spaeteren Write).
     run_dir = lobby.run_dir
     guard_paths = {
-        pk: _completion_guard_path(run_dir, table.chrononaut_ids[pk], section_id)
+        pk: _completion_guard_path_for_read(run_dir, table.chrononaut_ids[pk], section_id)
         for pk in table.members
     }
-    final_path = _completion_final_path(run_dir, section_id)
-    plan_path = _completion_plan_path(run_dir, section_id)
+    final_path = _completion_final_path_for_read(run_dir, section_id)
+    plan_path = _completion_plan_path_for_read(run_dir, section_id)
 
     if final_path.exists():
         try:
             final_data = json.loads(final_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             final_data = {}
-        if final_data.get("table_id") == table.table_id and final_data.get("section_id") == section_id:
+        final_members = final_data.get("members") if isinstance(final_data, dict) else None
+        # NACHZUG r4 (01_REVIEW.md "SIBYLLE", completion_final_partial): eine
+        # NICHT-leere Mitgliederliste allein war bislang ausreichend -- ein
+        # direkter Store-Aufruf mit nur EINEM von fuenf Mitgliedern im Final
+        # meldete dadurch faelschlich Erfolg. Ein historisches Final muss zu
+        # seinen Mitgliedern PASSEN: GENAU die aktuellen Tischmitglieder,
+        # nicht irgendeine nichtleere Teilmenge.
+        if (
+            final_data.get("table_id") == table.table_id and final_data.get("section_id") == section_id
+            and isinstance(final_members, list) and final_members
+            and set(final_members) == set(table.members)
+        ):
             persisted = Table.load(run_dir, table.table_id)
             if persisted.status != "closed":
                 persisted.status = "closed"
                 persisted.persist()
             return CompletionResult(
                 success=True, already_completed=True, written=False,
-                members_completed=list(final_data.get("members") or table.members), missing=[],
+                members_completed=list(final_members), missing=[],
                 reason="section_id bereits vollstaendig abgeschlossen (finalisiert) — kein zweiter Write.",
+            )
+        if final_data.get("table_id") == table.table_id and final_data.get("section_id") == section_id:
+            # NACHZUG r2 (F1, `final_no_members_core`): eine Final-Datei fuer
+            # GENAU diesen Tisch/diese section_id OHNE verwertbare
+            # Mitgliederliste ist KEIN Beleg, WER abgeschlossen hat --
+            # `table.members` darf hier NICHT als Ersatz fabriziert werden
+            # (das wuerde einen Abschnitt mit 0 tatsaechlichen Veroeffent-
+            # lichungen als 5 Abschluesse zaehlen). Kontrollierter Halt:
+            # kein Fake-Erfolg, kein neuer Plan/Harvest auf widerspruech-
+            # licher Grundlage, Tisch bleibt unangetastet. NACHZUG r4
+            # (completion_final_partial): dieselbe Haltung gilt JETZT auch
+            # fuer eine vorhandene, aber zu den aktuellen Tischmitgliedern
+            # NICHT passende (unvollstaendige/fremde) Mitgliederliste.
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"section_id {section_id!r} hat eine Final-Datei fuer Tisch {table.table_id!r} "
+                    f"ohne verwertbare Mitgliederliste -- kein Beleg fuer einen echten Abschluss, "
+                    f"kontrollierter Halt (kein Fake-Erfolg, kein neuer Plan)."
+                ),
             )
         return CompletionResult(
             success=False, already_completed=False, written=False,
@@ -2543,7 +3234,13 @@ def complete_section(
     if plan_path.exists():
         try:
             plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        # NACHZUG r4 (01_REVIEW.md "SIBYLLE", completion_damaged_plan):
+        # ungueltiges UTF-8 im Plan (`UnicodeDecodeError`) ist GENAUSO ein
+        # unlesbarer Plan wie ein OS-Fehler oder kaputtes JSON -- bislang
+        # NICHT abgefangen, lief roh bis zum Aufrufer durch, statt wie
+        # jeder andere unlesbare Plan kontrolliert zu halten (`plan_data =
+        # {}` faellt unten konsistent auf den "table_id passt nicht"-Zweig).
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             plan_data = {}
         if plan_data.get("table_id") != table.table_id:
             return CompletionResult(
@@ -2552,6 +3249,25 @@ def complete_section(
                 reason=(
                     f"section_id {section_id!r} hat bereits einen Abschluss-Auftrag von Tisch "
                     f"{plan_data.get('table_id')!r} — Kollision, Tisch {table.table_id!r} erbt keinen fremden Auftrag."
+                ),
+            )
+        # NACHZUG r2 (F1, `wrong_section_core`): table_id allein genuegt
+        # nicht -- ein an diesem Pfad liegender Plan, der INHALTLICH an
+        # eine ANDERE section_id bindet (expliziter Widerspruch im Payload,
+        # s. `_plan_section_id_from_payload_or_filename`), darf NIE geerntet
+        # werden, bloss weil der Dateiname/die table_id zufaellig passen --
+        # kein Fallback ueberdeckt den expliziten Widerspruch. Ein Altplan
+        # OHNE eigenes `section_id`-Feld bleibt ueber den Dateiname-Fallback
+        # unveraendert vertrauenswuerdig (keine Migration noetig).
+        plan_section_id = _plan_section_id_from_payload_or_filename(plan_path, plan_data)
+        if plan_section_id != section_id:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"Abschluss-Auftrag an diesem Pfad bindet inhaltlich an section_id "
+                    f"{plan_section_id!r}, nicht an das angefragte {section_id!r} -- Widerspruch, "
+                    f"kein Ernten auf widerspruechlicher Grundlage."
                 ),
             )
         return _resume_and_harvest(
@@ -2595,10 +3311,29 @@ def complete_section(
     # Harvest `finalize("", resume_section_id=...)`) -- ein tatsaechlich
     # mitgegebener (auch ungueltiger) Block wird NIE durch den Cache
     # ueberschrieben.
+    # NACHZUG r4 (01_REVIEW.md "Doppelbestand vor Auswahl und Versand",
+    # cache_twins): ein widerspruechlicher Doppelbestand im Cache
+    # (`AmbiguousLegacyStateError`) darf NICHT durch eine stillschweigende
+    # Namenswahl (die bisherige, fehlerhafte Digest-Praeferenz) verdeckt
+    # werden -- kontrollierter Halt VOR jeder Auswahl/Planbindung/
+    # Veroeffentlichung fuer DIESE Section, keine weitere GM-Nachforderung.
+    # Beide Belege bleiben unangetastet.
     for pk in table.members:
         if harvested_saves.get(pk) is not None:
             continue
-        cached_block = _load_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk])
+        try:
+            cached_block = _load_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk])
+        except AmbiguousLegacyStateError:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"section_id {section_id!r}: widerspruechlicher Doppelbestand im Pending-Valid-"
+                    f"Cache fuer {pk!r} (bounded UND legacy-natuerlicher Pfad existieren gleichzeitig) "
+                    f"-- kontrollierter Halt, keine Auswahl/Veroeffentlichung auf widerspruechlicher "
+                    f"Grundlage."
+                ),
+            )
         if cached_block is not None:
             harvested_saves[pk] = cached_block
 
@@ -2617,7 +3352,26 @@ def complete_section(
         for pk in table.members:
             if pk in missing_set:
                 continue
-            _store_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk], harvested_saves[pk])
+            # NACHZUG r5 (01_REVIEW.md "write"): dieselbe Doppelbestands-
+            # Gefahr wie beim Lese-Cache oben (`AmbiguousLegacyStateError`)
+            # besteht auch hier auf der SCHREIBENDEN Seite -- bislang
+            # ungefangen, liesse diesen Zweig mit einer rohen Ausnahme statt
+            # einem kontrollierten Halt durchschlagen. Kontrollierter Halt
+            # VOR jedem weiteren Fortschritt (keine Auswahl/Planbindung/
+            # Veroeffentlichung/Nachforderung fuer DIESE Section), beide
+            # widerspruechlichen Belege bleiben unangetastet.
+            try:
+                _store_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk], harvested_saves[pk])
+            except AmbiguousLegacyStateError:
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"section_id {section_id!r}: widerspruechlicher Doppelbestand im Pending-"
+                        f"Valid-Cache fuer {pk!r} -- kontrollierter Halt, keine Auswahl/"
+                        f"Veroeffentlichung auf widerspruechlicher Grundlage."
+                    ),
+                )
         return CompletionResult(
             success=False, already_completed=False, written=False,
             members_completed=[], missing=missing,
@@ -2637,8 +3391,16 @@ def complete_section(
             reason=override_hold_reason,
         )
 
+    # REWORK r3 (B): `section_id` jetzt ADDITIV im Plan-Payload (vorher nur
+    # `table_id`/`members`) -- `_open_completion_order_for_table`/`_member_
+    # bound_by_open_order` leiteten `section_id` bisher AUSSCHLIESSLICH aus
+    # dem Dateinamen ab (`p.name[: -len('__plan.json')]`); fuer einen
+    # DIGEST-benannten Plan (section_id >200 Byte) ist das nicht mehr der
+    # echte section_id. Ein zusaetzliches dict-Feld bricht KEINEN
+    # bestehenden Leser (alle lesen ueber `.get(...)`), s. `_plan_section_
+    # id_from_payload_or_filename`.
     plan_data = {
-        "table_id": table.table_id,
+        "table_id": table.table_id, "section_id": section_id,
         "members": {
             pk: {
                 "round_no": identity_states[pk].get("rounds_played", 0) + 1,
@@ -2697,8 +3459,20 @@ def complete_section(
     # fuer `section_id` (s. `plan_path.exists()`-Zweig oben) -- der
     # Lese-Cache oben wird fuer diese `section_id` nie wieder gelesen,
     # reine Hygiene (kein Korrektheitserfordernis).
+    #
+    # NACHZUG r2 (F3): `_clear_pending_valid_block` kann seit dem
+    # `twins_cache`-Fix `AmbiguousLegacyStateError` werfen (bounded- UND
+    # legacy-Cache gleichzeitig vorhanden) -- der Plan ist an dieser Stelle
+    # bereits committet (Point-of-no-Return, s.o.), der Cache wird fuer
+    # diese `section_id` ohnehin nie wieder gelesen. Ein nicht aufloesbarer
+    # Zwilling an diesem rein additiven Hygienepfad darf den bereits
+    # gewonnenen Abschluss NICHT zum Absturz bringen -- beide Altbestaende
+    # bleiben dann einfach unberuehrt liegen.
     for pk in table.members:
-        _clear_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk])
+        try:
+            _clear_pending_valid_block(run_dir, table.table_id, section_id, table.chrononaut_ids[pk])
+        except AmbiguousLegacyStateError:
+            pass
 
     return _resume_and_harvest(
         lobby, table, section_id, plan_data, states_dir, today, guard_paths,
