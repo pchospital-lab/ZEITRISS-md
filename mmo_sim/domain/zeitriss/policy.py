@@ -31,24 +31,63 @@ def is_save_command(text: str | None) -> bool:
     return (text or "").strip().casefold() in {c.casefold() for c in SAVE_COMMANDS}
 
 
+LEVEL_UP_PENDING_MESSAGE = "Kodex: Level-Up ausstehend — Save nach Wahl."
+"""Die kanonische Meldung, mit der die SL ein `!save` VOR einer noch
+offenen Stufenwahl ablehnt (`meta/masterprompt_v6.md` §"Reihenfolge-Pflicht
+(Save-nach-Level-Up)": "Ein `!save` vor dem Level-Up ist unvollstaendig und
+muss angehalten werden"). Fester, dokumentierter Wortlaut -- kein Prosa-
+Ersatz, keine lose Schlagwortsuche."""
+
+
 def is_saveguard_rejection(gm_text: str | None) -> bool:
     """P3 (R4-Rundenabschluss): True, wenn `gm_text` (die GM-/SL-Antwort
-    dieses Turns) die KANONISCHE SaveGuard-Verweigerungsmeldung enthaelt --
-    `meta/masterprompt_v6.md` §"`!save` ausserhalb des HQ" schreibt dem GM
-    GENAU das feste Format `"SaveGuard: <Grund> - HQ-Save gesperrt."` vor
-    (`systems/gameflow/speicher-fortsetzung.md`: "Alle SaveGuards haengen
-    ihren Grund konsistent an das Suffix '- HQ-Save gesperrt.'"). Geprueft
-    wird das Zusammentreffen BEIDER fester Protokoll-Tokens -- kein freies
-    Prosa-/Substring-Matching auf irgendeinen Text, der nur "save" oder
-    "SaveGuard" enthaelt (das waere dieselbe verworfene Phrasen-Heuristik
-    wie die alte, tote Prosa-Variante des Completion-Triggers, s.
-    `build_save_command_completion_fallback`-Docstring). Ein exaktes
-    `!save` (`is_save_command`), auf das der GM mit dieser Meldung
-    antwortet, ist eine ausdrueckliche SaveGuard-/HQ-Verweigerung -- KEIN
-    Abschlussversuch (s. `core.runtime.SectionRuntime.completion_hit`s
-    dritte OR-Bedingung)."""
+    dieses Turns) EINE der ZWEI kanonischen Protokoll-Verweigerungsmeldungen
+    enthaelt --
+
+    1. Die SaveGuard-Verweigerung ausserhalb des HQ: `meta/masterprompt_v6.
+       md` §"`!save` ausserhalb des HQ" schreibt dem GM GENAU das feste
+       Format `"SaveGuard: <Grund> - HQ-Save gesperrt."` vor
+       (`systems/gameflow/speicher-fortsetzung.md`: "Alle SaveGuards
+       haengen ihren Grund konsistent an das Suffix '- HQ-Save
+       gesperrt.'").
+    2. Die Level-Up-Verweigerung im HQ (`LEVEL_UP_PENDING_MESSAGE`,
+       `meta/masterprompt_v6.md` §"Reihenfolge-Pflicht (Save-nach-Level-
+       Up)"): ein offener Levelaufstieg ist kein Formatfehler -- diese
+       Meldung hat Vorrang vor jedem anderen Signal in DERSELBEN Antwort
+       (ein gueltiger Save-Block, ein Abschlussmarker, eine Nachforderung,
+       s. `core.runtime.SectionRuntime.finalize`s Verweigerungs-Gate).
+
+    Beide Faelle sind dieselbe Protokollklasse: eine ausdrueckliche,
+    kanonisch formulierte SL-Verweigerung, auf die KEIN Abschlussversuch
+    (s. `core.runtime.SectionRuntime.completion_hit`s dritte OR-Bedingung)
+    folgen darf. Geprueft wird ZEILENBASIERT, nicht per blankem Substring:
+    eine kanonische Verweigerung ist eine eigene SL-Steuerzeile -- nicht
+    derselbe Wortlaut, der nur als historisches Zitat INNERHALB eines
+    ```json-Save-Blocks (z. B. in einer Zusammenfassung) oder als
+    Dialogzitat in einem laengeren Prosasatz auftaucht. Zeilen innerhalb
+    von ```-Fences werden deshalb uebersprungen; ausserhalb zaehlt eine
+    Zeile, wenn sie (Whitespace und umgebende Inline-Code-Backticks
+    bereinigt) GENAU der Level-Up-Meldung entspricht ODER mit
+    "SaveGuard:" beginnt und "HQ-Save gesperrt" enthaelt (das feste
+    SaveGuard-Suffix). Kein freies Prosa-/Teilstring-Matching ausserhalb
+    dieser zwei festen Wortlaute (das waere dieselbe verworfene Phrasen-
+    Heuristik wie die alte, tote Prosa-Variante des Completion-Triggers,
+    s. `build_save_command_completion_fallback`-Docstring)."""
     text = gm_text or ""
-    return "SaveGuard:" in text and "HQ-Save gesperrt" in text
+    fenced = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        candidate = stripped.strip("`").strip()
+        if candidate == LEVEL_UP_PENDING_MESSAGE:
+            return True
+        if candidate.startswith("SaveGuard:") and "HQ-Save gesperrt" in candidate:
+            return True
+    return False
 
 
 def build_save_command_completion_fallback(table, harvest_extractor=save_lib.harvest_from_debrief):
@@ -171,6 +210,23 @@ class ZeitrissHarvestValidator:
         return (
             state.get("persona_key") == persona_key
             and state.get("plays_char", {}).get("character_id") == expected_chrononaut_id
+        )
+
+    def validate_lineage(
+        self, block: dict, own_current_block: dict | None, *, own_state_reliable: bool = True
+    ) -> bool:
+        """ZR3330 (00_AUFTRAG.md): OPTIONALE dritte Pruefmethode (duck-typed,
+        `core.runtime`/`core.save_correction`/`core.store` rufen sie nur
+        ueber `getattr(..., "validate_lineage", None)` auf -- ein Validator
+        ohne diese Methode, z.B. `NullHarvestValidator`, bleibt unveraendert
+        wirkungslos uebersprungen, A1/A27). `core/store.py` kennt weder
+        "save_id" noch "parent_save_id" -- beide Kerne reichen nur rohe
+        Dicts durch (`block`, der ZULETZT VEROEFFENTLICHTE eigene Current-
+        Save `own_current_block`); die Feldnamen bleiben ausschliesslich
+        hier gebunden (`save_validation.validate_parent_lineage`)."""
+        own_save_id = own_current_block.get("save_id") if isinstance(own_current_block, dict) else None
+        return not save_validation_lib.validate_parent_lineage(
+            block, own_save_id, own_state_reliable=own_state_reliable
         )
 
 

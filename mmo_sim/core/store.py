@@ -2401,7 +2401,7 @@ def _clear_pending_valid_block(run_dir: str | Path, table_id: str, section_id: s
 def _validate_harvest(
     table: Table, harvest: dict[str, dict], states_dir: str | Path,
     harvest_validator: HarvestValidator, persona_state_store: PersonaStateStore,
-    *, best_effort_pks: frozenset[str] = frozenset(),
+    *, best_effort_pks: frozenset[str] = frozenset(), run_dir: str | Path | None = None,
 ) -> tuple[list[str], dict[str, dict], set[str]]:
     """A1/A27: alle Domaenenregeln (v7/char-id/Ein-Figur o.ae.) leben
     ausschliesslich in `harvest_validator` — dieser Kern ruft nur die zwei
@@ -2442,6 +2442,31 @@ def _validate_harvest(
         if not harvest_validator.validate_identity(state, pk, expected_id):
             missing.append(pk)
             continue
+        # ZR3330 (00_AUFTRAG.md, pending-valid/Publish-Gate): zusaetzliche,
+        # OPTIONALE (duck-typed) Vorgaenger-Pruefung -- NUR aktiv, wenn der
+        # Aufrufer `run_dir` mitgibt (die `_resume_and_harvest`-Revalidierung
+        # eines bereits gepinnten/committeten Plans tut das NICHT, s.
+        # Docstring oben) UND `harvest_validator` die optionale Methode
+        # traegt. Ein fremder/abweichender Vorgaenger zaehlt wie jeder
+        # andere scheiternde Block als `missing` -- kein Plan/Pin/Publish
+        # fuer diesen Block, derselbe Nachforder-/HOLD-Weg wie sonst.
+        if run_dir is not None:
+            lineage_check = getattr(harvest_validator, "validate_lineage", None)
+            if lineage_check is not None:
+                own_current_block = load_current_save(run_dir, pk, persona_state_store, states_dir)
+                own_state_reliable = True
+                if own_current_block is None:
+                    # ZR3330-Vorgaenger r2: None = Absenz ODER Lesefehler; nur
+                    # hier disambiguieren. Bekannter, gerade unlesbarer Stand
+                    # (`CurrentSaveUnavailableError`) ist kein Erstzustand --
+                    # fremder Vorgaenger faellt wie sonst in `missing`.
+                    try:
+                        own_current_block = load_current_save_or_raise(run_dir, pk, persona_state_store, states_dir)
+                    except CurrentSaveUnavailableError:
+                        own_state_reliable = False
+                if not lineage_check(blk, own_current_block, own_state_reliable=own_state_reliable):
+                    missing.append(pk)
+                    continue
         identity_states[pk] = state
     return missing, identity_states, best_effort_applied
 
@@ -3339,7 +3364,7 @@ def complete_section(
 
     missing, identity_states, best_effort_applied = _validate_harvest(
         table, harvested_saves, states_dir, harvest_validator, persona_state_store,
-        best_effort_pks=frozenset(table.members) if best_effort else frozenset(),
+        best_effort_pks=frozenset(table.members) if best_effort else frozenset(), run_dir=run_dir,
     )
     if missing:
         # J4-ROOTFIX: jedes NICHT-missing Mitglied hat `_validate_harvest`
