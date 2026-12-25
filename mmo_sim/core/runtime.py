@@ -1289,6 +1289,35 @@ class SectionRuntime:
             sid = resume_section_id if resume_section_id is not None else section_id
             cid_to_pk = self.table.chrononaut_id_to_persona()
             harvested = self.harvest_extractor(text, cid_to_pk) if text else {}
+            # Reihenfolge-Pflicht (meta/masterprompt_v6.md §"Reihenfolge-Pflicht
+            # (Save-nach-Level-Up)", §"`!save` ausserhalb des HQ"): eine
+            # kanonische Protokoll-Verweigerung IN DIESER Antwort
+            # (`save_guard_rejection_detector`, s. `domain.zeitriss.policy.
+            # is_saveguard_rejection` -- deckt sowohl die SaveGuard- als auch
+            # die Level-Up-ausstehend-Meldung ab) hat Vorrang vor jedem
+            # anderen Signal derselben Antwort -- auch vor einem gleichzeitig
+            # vorhandenen Abschlussmarker oder formal gueltigen Save-Bloecken.
+            # Dieser Haken deckt BEIDE Aufrufarten von `finalize` ab: den
+            # normalen marker-/kommandogetriebenen Pfad UND den PRE-SEND-Pfad
+            # (`act()` uebergibt dort denselben Originaltext, der die
+            # Verweigerung bereits trug). Kein GM-Call, kein Plan-Pin, keine
+            # Nachforderung, keine Uebernahme -- der Abschnitt bleibt
+            # unveraendert offen.
+            if (
+                text and self.save_guard_rejection_detector is not None
+                and self.save_guard_rejection_detector(text)
+            ):
+                reason = (
+                    "Ausdrueckliche Protokoll-Verweigerung in dieser Antwort (SaveGuard- oder "
+                    "Level-Up-ausstehend-Meldung) -- hat Vorrang vor jedem Abschlussmarker/-block "
+                    "derselben Antwort, kein Abschluss, keine automatische Nachforderung."
+                )
+                self._emit("section_completion_rejected", ts, payload={"section_id": sid, "reason": reason})
+                held = store.CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[], reason=reason,
+                )
+                return SectionOutcome(completion=held, harvested=harvested, debrief_text=text)
             # G1_RAW_SAVE_CONFLICT (02-AUFTRAG.md §1): der Erstharvest oben
             # dedupliziert nach 'erster gewinnt' (`harvest_from_debrief`) --
             # zwei jeweils gueltige, aber ABWEICHENDE Bloecke DERSELBEN Figur
@@ -1312,6 +1341,63 @@ class SectionRuntime:
                 conflicts = self.harvest_conflict_detector(text, cid_to_pk)
                 if conflicts:
                     reason = "Save-Rohkonflikt (Erstharvest, kein stilles 'erster gewinnt'): " + "; ".join(conflicts)
+                    self._emit("section_completion_rejected", ts, payload={"section_id": sid, "reason": reason})
+                    held = store.CompletionResult(
+                        success=False, already_completed=False, written=False,
+                        members_completed=[], missing=[], reason=reason,
+                    )
+                    return SectionOutcome(completion=held, harvested=harvested, debrief_text=text)
+            # ZR3330 (00_AUFTRAG.md, direkter Pfad): dieselbe optionale
+            # (duck-typed) `validate_lineage`-Pruefung wie `core.save_
+            # correction.pursue_group_save_correction`/`core.store._validate_
+            # harvest` (s. dort) -- NUR am ERSTEN Annahmepunkt, parallel zum
+            # Rohkonflikt-Detektor oben: ein technisch vollstaendiger Block
+            # mit ausdruecklich FREMDEM `parent_save_id` (zeigt auf die
+            # save_id EINES ANDEREN Mitglieds) darf NIE ueber `store.
+            # complete_section` zum gueltigen Anschluss werden -- auch dann
+            # nicht, wenn er zusammen mit sonst gueltigen Bloecken anderer
+            # Mitglieder in DERSELBEN Antwort eintrifft (Auftrag: "Bei einem
+            # Konflikt keine Veroeffentlichung... fuer beide"). Haelt die
+            # GESAMTE Runde kontrolliert, BEVOR `store.complete_section`
+            # ueberhaupt aufgerufen wird -- kein Pin/Publish, keine
+            # automatische Nachforderung ueber die `missing`-Korrekturschleife
+            # (die wuerde fuer einen bereits VOLLSTAENDIG gebundenen, nur
+            # fremd-geparenteten Block nie erreicht, s. `core.save_
+            # correction`s Nachlieferpfad fuer den analogen fehlenden-Block-
+            # Fall). `self.harvest_validator` ohne diese optionale Methode
+            # (z.B. ein neutraler Dummy-Bausatz, A27) bleibt unveraendert
+            # wirkungslos uebersprungen -- dieser Kern kennt "parent_save_id"/
+            # "save_id" selbst nicht, er reicht nur rohe Dicts durch.
+            lineage_check = getattr(self.harvest_validator, "validate_lineage", None)
+            if (
+                harvested and lineage_check is not None
+                and store.open_completion_order_for_table(self.lobby.run_dir, self.table.table_id) is None
+            ):
+                foreign = []
+                for pk, blk in harvested.items():
+                    own_current_block = store.load_current_save(
+                        self.lobby.run_dir, pk, self.persona_state_store, states_dir,
+                    )
+                    own_state_reliable = True
+                    if own_current_block is None:
+                        # ZR3330-Vorgaenger r2: None heisst Absenz ODER
+                        # Lesefehler. Nur hier disambiguieren -- ein bekannter,
+                        # gerade unlesbarer Stand (`CurrentSaveUnavailableError`)
+                        # ist KEIN Erstzustand und darf einen fremden Verweis
+                        # nicht durchlassen (lokal behandelt, keine SL-Rueckfrage).
+                        try:
+                            own_current_block = store.load_current_save_or_raise(
+                                self.lobby.run_dir, pk, self.persona_state_store, states_dir,
+                            )
+                        except store.CurrentSaveUnavailableError:
+                            own_state_reliable = False
+                    if not lineage_check(blk, own_current_block, own_state_reliable=own_state_reliable):
+                        foreign.append(pk)
+                if foreign:
+                    reason = (
+                        "Fremder/abweichender persoenlicher Vorgaenger erkannt (parent_save_id "
+                        "verweist nicht auf den eigenen aktuellen Stand): " + ", ".join(sorted(foreign))
+                    )
                     self._emit("section_completion_rejected", ts, payload={"section_id": sid, "reason": reason})
                     held = store.CompletionResult(
                         success=False, already_completed=False, written=False,
@@ -1375,6 +1461,7 @@ class SectionRuntime:
                     gm_transport=self.gm_transport, cid_to_pk=cid_to_pk,
                     harvest_extractor=self.harvest_extractor,
                     emit=self._group_correction_status_emit, prev_ref_override=prev_ref_override,
+                    save_guard_rejection_detector=self.save_guard_rejection_detector,
                 )
             elif (
                 not harvest_completion.success and harvest_completion.missing
@@ -1463,6 +1550,7 @@ class SectionRuntime:
                         harvest_extractor=self.harvest_extractor,
                         emit=self._group_correction_status_emit, prev_ref_override=prev_ref_override,
                         require_hq=True,
+                        save_guard_rejection_detector=self.save_guard_rejection_detector,
                     )
             if not harvest_completion.success:
                 self._emit("section_completion_rejected", ts, payload={"section_id": sid, "reason": harvest_completion.reason})
@@ -2255,6 +2343,66 @@ class SectionRuntime:
             completion_marker_matches, request_binding_error=_request_binding_error,
             entry_matches=_entry_matches,
         )
+        # ZR3330 Fix A (00_AUFTRAG.md A, 01_PRUEFUNG.md A): ein gefundener
+        # Recovery-Kandidat, dessen `content` eine kanonische Protokoll-
+        # Verweigerung traegt (derselbe injizierte `save_guard_rejection_
+        # detector`, s. `finalize`s identisches Vorrang-Gate oben), darf NIE
+        # als wiederaufnehmbarer Abschluss gelten -- unabhaengig davon, ob er
+        # zusaetzlich einen Abschlussmarker oder einen bindbaren Save-Export
+        # traegt (GENAU der Bruch: beim Neuladen wuerde `find_recoverable_
+        # entry` diesen Eintrag sonst erneut als Kandidaten liefern und
+        # `finalize` unten OHNE jeden neuen Turn/Eingabe aufrufen -- die
+        # Runde haengt dauerhaft in der Ablehnung fest, 0 Eingaben/0 SL-
+        # Aufrufe). Als `(None, None)` behandelt faellt der Aufruf exakt in
+        # den normalen Spielweg darunter durch (Leader-Anker bereits gesetzt
+        # -> direkt in die Turn-Schleife, akzeptiert frische Eingaben/ein
+        # neues gueltiges `!save`). Kein Log-Eingriff, kein Rueckgriff auf
+        # aeltere Abschluesse, keine Uebernahme der abgelehnten Antwort --
+        # ein ECHTER (nicht abgelehnter) Recovery-Kandidat bleibt davon
+        # unberuehrt und wird weiterhin unveraendert geerntet.
+        if (
+            recoverable is not None and self.save_guard_rejection_detector is not None
+            and self.save_guard_rejection_detector(recoverable.get("content") or "")
+        ):
+            recoverable = None
+        # ZR3330 (00_AUFTRAG.md, direkter Pfad): GENAU dasselbe Muster wie
+        # Fix A direkt oberhalb (`save_guard_rejection_detector`) -- ohne
+        # diesen Haken wuerde ein beim ERSTEN Versuch bereits ueber
+        # `finalize`s `validate_lineage`-Gate (s. dort) kontrolliert
+        # angehaltener, aber weiterhin im sl_log gebundener Kandidat bei
+        # JEDEM Neuladen erneut als "recoverable" gefunden und erneut an
+        # `finalize` gereicht -- derselbe fremde Block wuerde identisch
+        # wieder angehalten, aber NIE 0 Eingaben/0 SL-Aufrufe fuer eine
+        # echte neue Spieleingabe freigeben (dieselbe Dauerschleifen-Gefahr
+        # wie bei Fix A). Als `(None, None)` behandelt faellt der Aufruf in
+        # den normalen Spielweg darunter durch -- die Turn-Schleife
+        # akzeptiert dann frische Eingaben/ein neues gueltiges `!save`.
+        if recoverable is not None:
+            lineage_check = getattr(self.harvest_validator, "validate_lineage", None)
+            if lineage_check is not None:
+                _recoverable_cid_to_pk = self.table.chrononaut_id_to_persona()
+                _recoverable_harvested = self.harvest_extractor(
+                    recoverable.get("content") or "", _recoverable_cid_to_pk,
+                )
+                for _pk, _blk in _recoverable_harvested.items():
+                    _own_current = store.load_current_save(
+                        self.lobby.run_dir, _pk, self.persona_state_store, states_dir,
+                    )
+                    _own_state_reliable = True
+                    if _own_current is None:
+                        # ZR3330-Vorgaenger r2: s. finalize-Stelle oben --
+                        # bekannter, gerade unlesbarer Stand bleibt kein
+                        # Erstzustand, der fremde Block darf nicht recoverable
+                        # bleiben.
+                        try:
+                            _own_current = store.load_current_save_or_raise(
+                                self.lobby.run_dir, _pk, self.persona_state_store, states_dir,
+                            )
+                        except store.CurrentSaveUnavailableError:
+                            _own_state_reliable = False
+                    if not lineage_check(_blk, _own_current, own_state_reliable=_own_state_reliable):
+                        recoverable = None
+                        break
         if hold_reason is not None:
             self._status_fn(f"Speicherabschluss HOLD: {hold_reason}")
             self._emit("section_completion_rejected", ts, payload={"section_id": section_id, "reason": hold_reason})

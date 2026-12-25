@@ -2676,6 +2676,7 @@ def pursue_group_save_correction(
     cid_to_pk: dict, harvest_extractor, max_attempts: int = MAX_ADDITIONAL_REQUESTS,
     emit=None, prev_ref_override: dict[str, dict | None] | None = None,
     require_hq: bool = False,
+    save_guard_rejection_detector=None,
 ):
     """F2-NACHZUG (ZR-R9-PR3316-PREMERGE-NACHZUG-20261122, GROUP-REVIEW.md
     F2, additiv, KEYWORD-ONLY, Default `False` -- JEDER bestehende Aufrufer
@@ -3598,6 +3599,42 @@ def pursue_group_save_correction(
                 raw_text=outcome.text or "",
             )
 
+        # ZR3330 Fix B (00_AUFTRAG.md B, 01_PRUEFUNG.md B): derselbe injizierte
+        # `save_guard_rejection_detector` (s. `core.runtime.SectionRuntime.
+        # finalize`s identisches Vorrang-Gate) hat Vorrang vor JEDER weiteren
+        # Auswertung DIESER Korrekturantwort -- eine ausdruecklich abgelehnte
+        # Gastnachlieferung darf WEDER bester Kandidat (`update_best_
+        # candidate`) NOCH uebernommener Stand (`mark_adopted`) werden, auch
+        # wenn sie zusaetzlich einen formal gueltigen Save-Block traegt (der
+        # belegte Fall: `outcome.text` traegt BEIDES). Der empfangene Block
+        # und der verbrauchte Versuch bleiben belegt (Archivierung oben,
+        # `begin_attempt` bereits vor dem Versand) -- aber terminal `mark_
+        # hold` statt `_reset_for_next_attempt`: keine automatische
+        # Folgeanforderung, kein Best-effort aus dieser Sperre (`last_reason`
+        # erfuellt bewusst KEINEN der beiden von `has_resumable_group_hold`
+        # anerkannten Re-Entry-Gruende), kein Wiederanlaufen der offenen
+        # Runde (`_clear_open_round_best_effort` unten). Der Tisch selbst
+        # bleibt spielbar -- dieser `break` verlaesst nur die Korrekturrunde,
+        # nicht den Abschnitt; eine spaetere frische Antwort (neuer Turn,
+        # neue Runde) verwendet wieder die aktuellen, unveraenderten Werte.
+        if (
+            outcome.text and save_guard_rejection_detector is not None
+            and save_guard_rejection_detector(outcome.text)
+        ):
+            reason = (
+                "Ausdrueckliche Protokoll-Verweigerung in der Korrekturantwort (SaveGuard- oder "
+                "Level-Up-ausstehend-Meldung) -- hat Vorrang vor jedem gleichzeitig enthaltenen "
+                "Save-Block, kein Kandidat, keine Uebernahme, kein Best Effort, keine automatische "
+                "Folgeanforderung aus dieser Sperre."
+            )
+            for c in candidates:
+                mark_hold(run_dir, c["repair_key"], reason=reason)
+            _clear_open_round_best_effort(run_dir, table.table_id, section_id)
+            emit("save_correction_hold", {
+                "section_id": section_id, "table_id": table.table_id, "reason": reason,
+            })
+            break
+
         new_saves = harvest_extractor(outcome.text or "", cid_to_pk)
         # G02/SC06 (W54-Fix): der (unveraenderte, injizierbare)
         # `harvest_extractor` selbst bleibt verlustbehaftet ('erster
@@ -3680,6 +3717,38 @@ def pursue_group_save_correction(
                         "persona_key": pk, "reason": "unjustified_semantic_drift",
                     })
                     continue  # alten (ungueltigen) Stand NICHT durch die gedriftete Antwort ersetzen
+            # ZR3330 (00_AUFTRAG.md, Gastnachlieferung): dieselbe optionale
+            # (duck-typed) `validate_lineage`-Pruefung wie `core.runtime.
+            # SectionRuntime.finalize`/`core.store._validate_harvest` (s.
+            # dort) -- EXAKT wie Fix B (`save_guard_rejection_detector`
+            # oben): ein nachgeforderter, sonst schema-/bindungs-valider
+            # Kandidat mit ausdruecklich FREMDEM `parent_save_id` wird NIE
+            # bester Kandidat (`update_best_candidate`) oder uebernommener
+            # Stand (`mark_adopted`) -- terminal `mark_hold`, KEIN Best-
+            # Effort, KEINE automatische Folgeanforderung aus dieser Sperre
+            # (der bereits verbrauchte Versuch bleibt gezaehlt, `begin_
+            # attempt` lief bereits vor dem Versand).
+            lineage_check = getattr(harvest_validator, "validate_lineage", None)
+            if lineage_check is not None:
+                own_current_block = store.load_current_save(run_dir, pk, persona_state_store, states_dir)
+                own_state_reliable = True
+                if own_current_block is None:
+                    # ZR3330-Vorgaenger r2: None = Absenz ODER Lesefehler; nur
+                    # hier disambiguieren. Bekannter, gerade unlesbarer Stand
+                    # (`CurrentSaveUnavailableError`) ist kein Erstzustand --
+                    # terminaler mark_hold wie beim fremden Vorgaenger, kein
+                    # Best-Effort/keine Adoption; nach Wiederlesbarkeit regulaer.
+                    try:
+                        own_current_block = store.load_current_save_or_raise(run_dir, pk, persona_state_store, states_dir)
+                    except store.CurrentSaveUnavailableError:
+                        own_state_reliable = False
+                if not lineage_check(new_block, own_current_block, own_state_reliable=own_state_reliable):
+                    mark_hold(run_dir, c["repair_key"], reason="foreign_parent_save_id")
+                    emit("save_correction_hold", {
+                        "section_id": section_id, "table_id": table.table_id,
+                        "persona_key": pk, "reason": "foreign_parent_save_id",
+                    })
+                    continue  # fremder Vorgaenger -- NIE Kandidat/Adoption fuer diesen Block
             # F2-NACHZUG (ZR-R9-PR3316-PREMERGE-NACHZUG-20261122, GROUP-
             # REVIEW.md F2): dieser nachgeforderte Block fehlte beim aktiven
             # PRE-SEND-Erstcheck noch komplett (Sache von `missing`, s.

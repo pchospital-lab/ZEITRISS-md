@@ -238,6 +238,63 @@ def validate_binding(block: dict, expected_chrononaut_id: str) -> list:
     return errors
 
 
+def validate_parent_lineage(
+    block: dict, own_current_save_id: str | None, *, own_state_reliable: bool = True
+) -> list[BindingError]:
+    """ZR3330 (00_AUFTRAG.md, 01_PRUEFUNG.md): prueft `block['parent_save_id']`
+    GEGEN den save_id des EIGENEN, bereits veroeffentlichten Current-Saves
+    (`own_current_save_id`, vom Aufrufer uebergeben -- diese Funktion liest
+    NIE einen Store/State, reine Vergleichslogik ohne Seiteneffekt). Erlaubt
+    bleiben ausdruecklich kompatible Erststaende/null:
+
+    - `parent_save_id` fehlt/ist `None` -> kein Fehler (kein neues Gate fuer
+      bisher kompatible Bloecke ohne dieses Feld);
+    - noch KEIN bekannter eigener Vorgaenger (`own_current_save_id is None`,
+      z.B. die allererste Veroeffentlichung dieser Figur) -> kein Fehler,
+      unabhaengig vom Wert in `block` (nichts zum Abgleichen vorhanden);
+    - `parent_save_id == own_current_save_id` -> kein Fehler (eigene Kette
+      fortgesetzt).
+
+    Nur wenn ein eigener Vorgaenger BEKANNT ist UND `parent_save_id` GESETZT
+    ist UND davon ABWEICHT (typischerweise die `save_id` einer ANDEREN
+    Figur), liefert diese Funktion einen `BindingError` -- der Aufrufer haelt
+    dann kontrolliert (kein Publish/Pin/Adopt fuer diesen Block, s.
+    `core.runtime`/`core.save_correction`/`core.store`)."""
+    if not isinstance(block, dict):
+        return []
+    parent = block.get("parent_save_id")
+    if parent is None:
+        return []
+    if not own_state_reliable:
+        # ZR3330-Vorgaenger r2 (00_AUFTRAG.md "Ein belegtes Problem"): der
+        # eigene aktuelle Stand ist BEKANNT vorhanden, aber gerade nicht
+        # lesbar (`own_state_reliable=False`, vom Aufrufer ueber `store.
+        # CurrentSaveUnavailableError` unterschieden). Ein ausdruecklich
+        # GESETZTER `parent_save_id` laesst sich dann nicht gegen den eigenen
+        # Stand bestaetigen -- er darf KEINEN Abschluss bewirken (kein
+        # Publish/Pin/Adopt, keine Rundenerhoehung, Sperren bleiben). Nach
+        # Wiederlesbarkeit erneut `!save`. `parent_save_id is None` (oben
+        # bereits behandelt) bleibt unberuehrt: ein Block ohne
+        # Vorgaengeranspruch erzwingt ohnehin keinen fremden Anschluss.
+        return [BindingError(
+            "unreadable_own_predecessor",
+            f"Save-Block nennt parent_save_id={parent!r}, der eigene aktuelle Stand ist jedoch "
+            "bekannt vorhanden und gerade nicht lesbar -- ein ausdruecklicher Vorgaengerverweis "
+            "wird dann NICHT als gueltiger Anschluss der eigenen persoenlichen Save-Kette "
+            "uebernommen (kein Abschluss auf unsicherer Grundlage).",
+        )]
+    if own_current_save_id is None:
+        return []
+    if parent == own_current_save_id:
+        return []
+    return [BindingError(
+        "foreign_parent_save_id",
+        f"Save-Block verweist mit parent_save_id={parent!r} auf einen FREMDEN/abweichenden "
+        f"Vorgaenger -- der eigene aktuelle Stand hat save_id={own_current_save_id!r}. Wird NICHT "
+        "als gueltiger Anschluss der eigenen persoenlichen Save-Kette uebernommen.",
+    )]
+
+
 def validate_save_block(block: dict | None, expected_chrononaut_id: str) -> AcceptanceResult:
     """Einheitlicher Annahmepunkt-Kern (01_AUFTRAG_SAVEGATE.md §B). Liefert
     IMMER einen vollstaendigen `AcceptanceResult`, auch bei `block is None`
