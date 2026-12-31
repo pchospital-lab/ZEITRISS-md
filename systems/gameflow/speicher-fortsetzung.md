@@ -1284,6 +1284,26 @@ ZEITRISS behandelt Mehrfach-Loads nicht mehr als reinen Host-Import, sondern als
   - `status`: `attached|hq|assigned|recovering|missing|rival`
   - `offscreen`: max 1 Satz pro NPC und Rückkehrfenster
 - Bei HQ-`!save` werden ältere Echos verdichtet (Prune), nicht unkontrolliert gestapelt.
+- **`npc_roster`-Überlauf bereits im Export-Entwurf auflösen (nicht erst nach
+  Rückfrage):** Übersteigt die persönliche Liste beim Schreiben 6 Einträge,
+  VOR dem Export nach Vorrang kürzen (aktive Begleiter → persönliche Bindung
+  → offener Faden → Rest). Für JEDEN so entfallenden Eintrag mit `hook`
+  GENAU EINE kompakte `logs.notes[]`-Zeile (Form `"<id> <hook>"`) mit
+  seinem Kernhook ergänzen (dedupliziert, Budget 24) — im SELBEN Entwurf,
+  nicht als separate Korrektur. Ausnahme: die oben genannten neun festen
+  ITI-Hauskanon-IDs brauchen für ihre reine Teamzugehörigkeit (`active_
+  npc_ids`) keine eigene Rosterzeile und entsprechend auch keine Notiz,
+  wenn eine solche Zeile nie geschrieben wurde — keine Lockerung für
+  irgendeine andere ID, nur diese neun, und nur für das Fehlen der Zeile
+  selbst. Trägt ein Hauskanon-Kontakt ausnahmsweise dennoch eine echte
+  `npc_roster`-Zeile mit eigenem `hook` und entfällt GENAU DIESE Zeile,
+  bleibt ihr individueller Hook wie jede andere entfallende Zeile
+  belegpflichtig (eigene kompakte `logs.notes[]`-Zeile nötig). `active_
+  npc_ids` bleibt dabei zwingend konsistent: jede ID muss nach der Kürzung
+  genau einer verbliebenen Rosterzeile ODER einer der neun Hauskanon-IDs
+  entsprechen; eine reine Formatkorrektur darf keine aktive Bindung
+  unbemerkt mitentfernen oder umbenennen (ein echter Inworld-Abgang bleibt
+  moeglich und sichtbar).
 
 ### Slot-Regel für Mensch/NPC-Mischgruppen
 

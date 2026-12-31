@@ -11,8 +11,10 @@ Bausatz (ACCILOG/ARXION, spaeter) wuerde eine eigene Policy unter
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
+from . import save_correction as save_correction_domain
 from . import save_validation as save_validation_lib
 from . import saves as save_lib
 
@@ -30,6 +32,13 @@ def is_save_command(text: str | None) -> bool:
     GM-Antwort (s. `build_save_command_completion_fallback`)."""
     return (text or "").strip().casefold() in {c.casefold() for c in SAVE_COMMANDS}
 
+
+#: ZR3330-Save-Haertung: Pfadmuster fuer `ZeitrissHarvestValidator.
+#: validate_not_recurring_rejected_hold`s eigene, bewusst engere Ausnahme --
+#: siehe dortiger Docstring/Kommentar. Nur dieser EINE Aufrufer liest dieses
+#: Muster; `detect_unjustified_drift`/`detect_structural_cap_overflow_silent_
+#: trace_loss` selbst bleiben fuer jeden anderen Aufrufer unveraendert scharf.
+_RESUME_IGNORED_NOTES_PATH_RE = re.compile(r"^/logs/notes/\d+$")
 
 LEVEL_UP_PENDING_MESSAGE = "Kodex: Level-Up ausstehend — Save nach Wahl."
 """Die kanonische Meldung, mit der die SL ein `!save` VOR einer noch
@@ -204,7 +213,45 @@ class ZeitrissHarvestValidator:
         cid = save_lib.block_char_id(block)
         if cid != expected_chrononaut_id:
             return False
-        return save_validation_lib.validate_save_block(block, expected_chrononaut_id).accepted
+        # ZR3330-Save-Haertung: dies ist der Export-/Harvest-
+        # Gate-Aufruf (neuer persoenlicher Save vor Uebernahme) -- hier,
+        # NICHT am gemeinsamen Ladepfad, greift der neue orphan-Verweis-
+        # Check (`check_export_gate=True`, s. `save_validation.validate_
+        # binding`-Docstring).
+        return save_validation_lib.validate_save_block(
+            block, expected_chrononaut_id, check_export_gate=True,
+        ).accepted
+
+    def validate_block_for_resume(self, block: dict | None, expected_chrononaut_id: str) -> bool:
+        """ZR3330-Save-Haertung: OPTIONALE, duck-typed Variante von `validate_block` --
+        `core.store._resume_and_harvest` (Wiederaufnahme eines bereits
+        GEPINNTEN Abschluss-Auftrags, s. `core.store._validate_harvest`s
+        `prefer_resume_validation`) ruft sie bevorzugt ueber `getattr(...,
+        'validate_block_for_resume', None)` auf; ein Validator ohne diese
+        Methode faellt unveraendert auf `validate_block` zurueck (A1/A27).
+
+        Volle Schema-/Ein-Figur-/char_id-Pruefung bleibt UNVERAENDERT --
+        NUR die beiden npc_roster-ZUSATZPRUEFUNGEN (Dopplung, Orphan-
+        Verweis) entfallen (`check_npc_roster_integrity=False`). Ein bereits
+        VOR Einfuehrung dieser Pruefungen angenommener, gepinnter Abschluss-
+        Auftrag darf durch eine SPAETER hinzugefuegte, striktere Regel nicht
+        rueckwirkend unlesbar werden ("enges Upgrade-Fenster,
+        keine allgemeine Unlesbarkeit alter Spielstaende") -- der normale
+        Export-/Adoptionsgate-Weg (`validate_block` oben, `domain.zeitriss.
+        save_correction.evaluate`) bleibt davon komplett unberuehrt, bleibt
+        unveraendert scharf fuer jeden NEUEN Export/jede neue Korrektur."""
+        if block is None:
+            return False
+        if block.get("v") != 7:
+            return False
+        if save_lib.single_character_count(block) != 1:
+            return False
+        cid = save_lib.block_char_id(block)
+        if cid != expected_chrononaut_id:
+            return False
+        return save_validation_lib.validate_save_block(
+            block, expected_chrononaut_id, check_export_gate=False, check_npc_roster_integrity=False,
+        ).accepted
 
     def validate_identity(self, state: dict, persona_key: str, expected_chrononaut_id: str) -> bool:
         return (
@@ -228,6 +275,108 @@ class ZeitrissHarvestValidator:
         return not save_validation_lib.validate_parent_lineage(
             block, own_save_id, own_state_reliable=own_state_reliable
         )
+
+    def validate_not_recurring_rejected_hold(
+        self, block: dict, *, run_dir, table_id: str, section_id: str, char_id: str,
+    ) -> bool:
+        """ZR3330-Save-Haertung:
+        VIERTE OPTIONALE Pruefmethode (duck-typed wie `validate_lineage` --
+        `core.store._validate_harvest` ruft sie nur ueber `getattr(...,
+        'validate_not_recurring_rejected_hold', None)` auf, ein Validator
+        ohne diese Methode bleibt unveraendert uebersprungen, A1/A27).
+        `core/store.py` kennt weder 'npc_roster' noch 'structural_cap_
+        overflow' -- diese Pruefung bleibt komplett hier gebunden.
+
+        Schliesst die Luecke, die `detect_unjustified_drift`/`detect_
+        structural_cap_overflow_silent_trace_loss` naturgemaess NICHT sehen:
+        beide laufen NUR INNERHALB der Korrekturschleife (`core.save_
+        correction.pursue_group_save_correction`), die ausschliesslich bei
+        einem schema-/bindungs-UNGUELTIGEN (`missing`) Kandidaten erreicht
+        wird. Ein Block, der GENAU dieselbe luckenhafte Kuerzung wie ein
+        bereits TERMINAL gehaltener Korrekturversuch traegt, aber selbst
+        schema-/bindungs-valide ist (z.B. weil er innerhalb des Rosterzeilen-
+        Caps liegt), erreicht `complete_section` stattdessen ueber den ganz
+        NORMALEN Abschlussweg (frischer `!save`/Markertreffer) -- OHNE
+        jemals gegen die eigene Ablehnungshistorie geprueft zu werden.
+
+        Liest den ZULETZT fuer `char_id`/`table_id`/`section_id` gebundenen
+        Korrekturdatensatz (`core.save_correction.load_record`); ohne
+        Datensatz, ohne terminalen `STATE_HOLD` oder ohne gebundenen
+        `bound_block` (= der Entwurf, GEGEN den die Korrekturschleife den
+        Cap-Overflow zuletzt festgestellt hat) gibt es nichts zu
+        rekonstruieren -- `True` (kein bestehender Aufrufer ohne terminale
+        Korrekturakte wird dadurch je eingeschraenkt). Sonst wird GENAU
+        dieselbe Pruefung wie im Korrekturpfad erneut gegen `bound_block`
+        gefahren (dieselben zwei Funktionen, EIN Entfallbegriff -- kein
+        zweiter, leicht abweichender Pfad): traegt `block` denselben
+        unjustified_drift- ODER silent-trace-loss-Treffer wie der bereits
+        gehaltene Entwurf, bleibt er `False` (weiterhin `missing` -- der
+        Aufrufer sendet NICHT automatisch erneut, s. `pursue_group_save_
+        correction`s bestehender `STATE_HOLD`-Skip-Zweig: ein bereits
+        terminal gehaltener Datensatz ohne passenden Best-effort-
+        Adoptvertrag wird NIE erneut angefragt). Ein Block, der die
+        gemeldete Luecke tatsaechlich schliesst (z.B. die fehlende
+        kanonische Notiz nachliefert), besteht beide Pruefungen und bleibt
+        `True` -- regulaer abschliessbar, OHNE jede weitere Schleife."""
+        from ...core import save_correction as core_save_correction
+
+        repair_key = save_correction_domain.group_repair_key(table_id, section_id, char_id)
+        record = core_save_correction.load_record(run_dir, repair_key)
+        if record is None or record.get("state") != core_save_correction.STATE_HOLD:
+            return True
+        bound_block = record.get("bound_block")
+        if not isinstance(bound_block, dict):
+            return True
+        structure = save_validation_lib.validate_structure(bound_block)
+        error_paths = {e.path for e in structure.errors}
+        structural_cap_paths = frozenset(
+            e.path for e in structure.errors if e.check in core_save_correction.STRUCTURAL_CAP_OVERFLOW_CHECKS
+        )
+        if not structural_cap_paths:
+            return True
+        drift = save_correction_domain.detect_unjustified_drift(
+            bound_block, block, error_paths, structural_cap_paths=structural_cap_paths,
+        )
+        # ZR3330-Save-Haertung: ein echter neuer Entwurf muss weiterhin
+        # gegen den abgelehnten Verlust UND gegen weiterhin geltende
+        # Schutzregeln geprueft werden; das alte Formatkorrekturfenster darf
+        # dabei keine neuen Spielzuege einfrieren. Dieser Wiederaufnahme-Check prueft
+        # NUR, ob DIESELBE ablehnungsursaechliche Spur-Luecke (der Grund des
+        # `STATE_HOLD`) in `block` weiterhin besteht -- KEIN voller
+        # Gleichstand mit dem damals gehaltenen `bound_block`. VORHER wertete
+        # `drift` jede Abweichung ausserhalb der gemeldeten Fehlerpfade als
+        # Verstoss -- das traf auch eine schlicht FRISCHE `save_id` (jeder
+        # neue persoenliche Export traegt eine eigene) und eine GENUIN NEUE
+        # `logs.notes[]`-Zeile aus echtem, erst NACH dem HOLD gespieltem
+        # Inhalt (z.B. eine Antwort auf eine freie Befragung) -- beides ist
+        # kein Ruecksturz in denselben abgelehnten Entwurf. Beide Pfade
+        # bleiben fuer JEDEN ANDEREN Aufrufer (insb. die Korrekturschleife
+        # selbst, `core.save_correction.pursue_group_save_correction`)
+        # unveraendert scharf ueberwacht -- NUR diese eine Wiederaufnahme-
+        # pruefung ignoriert sie. Identitaet/Attribute/Inventar/aktiv
+        # gebundene oder erhaltene Rosterzeilen (jeder ANDERE Fund in
+        # `drift`) bleiben weiterhin blockierend.
+        relevant_drift = [
+            d for d in drift
+            if d[0] != "/save_id" and not _RESUME_IGNORED_NOTES_PATH_RE.match(d[0])
+        ]
+        if relevant_drift:
+            return False
+        # `strict_notes=False`: eine genuin neue, nach dem HOLD aus echtem
+        # Spiel entstandene Notiz (z.B. die `beat`-Antwort) ist hier KEINE
+        # unerklaerte Dublette -- die Spurdeckungs-/Alt-Inhalt-Pruefung
+        # selbst bleibt unveraendert scharf (s. Funktions-Docstring dort).
+        silent_loss = save_correction_domain.detect_structural_cap_overflow_silent_trace_loss(
+            bound_block, block, structural_cap_paths, strict_notes=False,
+        )
+        return not silent_loss
+
+
+class ZeitrissImportValidator(ZeitrissHarvestValidator):
+    """Prüft einen mitgebrachten Stand wie beim Laden, einschließlich eindeutiger NPC-IDs."""
+
+    def validate_block(self, block: dict | None, expected_chrononaut_id: str) -> bool:
+        return save_validation_lib.validate_save_block(block, expected_chrononaut_id).accepted
 
 
 class NullHarvestValidator:

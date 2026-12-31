@@ -1299,6 +1299,29 @@ weiter).
   Kontinuitätsrückblick. Split/Rejoin brauchen Inworld-Beats.
   Detail-Regeln (Join/Leave, Offscreen, Departure, Echo-Fortwirkung)
   → `systems/toolkit-gpt-spielleiter.md`.
+- **`npc_roster`/`active_npc_ids` am Speicherzeitpunkt (Budget bereits im
+  EINEN Entwurf einhalten, keine Korrekturrunde einplanen):** Vor dem Export
+  zählen: ergäben sich mehr als 6 persönliche `npc_roster`-Einträge, VOR dem
+  Schreiben nach Vorrang kürzen (aktive Begleiter → persönliche Bindung →
+  offener Faden → Rest) und für JEDEN dadurch entfallenden Eintrag mit
+  `hook` GENAU EINE kompakte, deduplizierte `logs.notes[]`-Zeile (Form
+  `"<id> <hook>"`) mit seinem Kernhook schreiben (Budget 24, s.o.) — direkt
+  in DIESEM Entwurf, nicht als spätere Nachbesserung. Ausnahme: die neun
+  festen ITI-Hauskanon-IDs (`systems/gameflow/speicher-fortsetzung.md`
+  §`continuity`-Kapsel "Diese Kernrollen gelten bereits ohne Save-Eintrag
+  als Hauskanon") tragen für ihre reine Zugehörigkeit zum Team (`active_npc_ids`)
+  GAR KEINE eigene Rosterzeile und entsprechend auch keine Notiz, wenn eine
+  solche Zeile nie geschrieben wurde — KEINE Lockerung für irgendeine andere
+  ID, nur diese neun, und nur für das Fehlen der Zeile selbst. Trägt ein
+  Hauskanon-Kontakt ausnahmsweise dennoch eine echte `npc_roster`-Zeile mit
+  eigenem `hook` und entfällt GENAU DIESE Zeile, bleibt ihr individueller
+  Hook wie jede andere entfallende Zeile belegpflichtig (eigene kompakte
+  `logs.notes[]`-Zeile nötig). Kein pauschales Abschneiden ohne Notiz, keine
+  erfundenen Notizen, keine Anhebung der 6/4-Grenze. Jede `active_npc_ids`-
+  ID muss genau einer verbleibenden Roster-Figur ODER einer der neun
+  Hauskanon-IDs entsprechen; eine reine Formatglättung darf dabei nie eine
+  aktive Bindung streichen, umbenennen oder stillschweigend ersetzen — ein
+  tatsächlicher Abgang/Wechsel bleibt als sichtbarer Inworld-Beat möglich.
 - **Legacy-Split-/Konvergenzdaten:** `continuity.split.family_id`,
   `resolved_threads[]`, `expected_threads[]`, `convergence_ready` und alte
   Mixed-Split-Allowlist-Daten werden ausschließlich beim historischen Import

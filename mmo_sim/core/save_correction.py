@@ -386,10 +386,30 @@ def public_hold_reason(reason: str | None) -> str:
     return save_correction_domain.public_hold_reason(reason)
 
 
-def mark_hold(run_dir: str | Path, repair_key: str, *, reason: str) -> dict:
+def mark_hold(
+    run_dir: str | Path, repair_key: str, *, reason: str, original_block=_UNSET_ORIGINAL_BLOCK,
+) -> dict:
+    """ZR3330-Save-Haertung:
+    `original_block` (additiv, KEYWORD-ONLY, Default der private `_UNSET_
+    ORIGINAL_BLOCK`-Sentinel -- JEDER bestehende Aufrufer ohne dieses
+    Argument bleibt bytegleich) stempelt bei ANGABE (auch `None`) denselben
+    `bound_block` wie `begin_attempt`/`load_or_init_record` -- der
+    GRUPPENPFAD (`pursue_group_save_correction`s Drift-/stiller-Verlust-
+    Fund) ruft bislang NIE `begin_attempt`/`load_or_init_record` MIT einem
+    `original_block` auf (reiner Gegenwarts-Resume-Pfad, s. dort), wodurch
+    `bound_block` fuer einen terminal gehaltenen Gruppendatensatz bisher
+    IMMER `None` blieb -- ohne durabel gebundenen Referenzentwurf kann ein
+    spaeterer, ausserhalb der Korrekturschleife eintreffender Kandidat
+    (`domain.zeitriss.policy.ZeitrissHarvestValidator.validate_not_
+    recurring_rejected_hold`) NICHT gegen dieselbe Ablehnung geprueft
+    werden. Reiner additiver Zusatz-Write IN DEMSELBEN `_write_record`-
+    Aufruf wie `state`/`last_reason` -- kein zweiter Schreibvorgang, kein
+    neuer Crashspalt."""
     record = dict(load_record(run_dir, repair_key))
     record["state"] = STATE_HOLD
     record["last_reason"] = reason
+    if original_block is not _UNSET_ORIGINAL_BLOCK:
+        record["bound_block"] = original_block
     record["updated_ts"] = time.time()
     _write_record(run_dir, repair_key, record)
     return record
@@ -435,7 +455,9 @@ def update_best_candidate(run_dir: str | Path, repair_key: str, *, block: dict, 
 STRUCTURAL_CAP_OVERFLOW_CHECKS = frozenset({"maxItems", "minItems"})
 
 
-def has_residual_structural_cap_overflow(block: dict, expected_chrononaut_id: str) -> bool:
+def has_residual_structural_cap_overflow(
+    block: dict, expected_chrononaut_id: str, *, for_import: bool = False,
+) -> bool:
     """RECONCILIATION-V3 (Owner-/Lead-Entscheidung, Verfeinerung des
     SAVECOMPAT-Vorrang-Diskriminators): wendet ZUERST dieselbe
     deterministische Wallet-Projektion an, die `core.compat_load_service.
@@ -472,12 +494,20 @@ def has_residual_structural_cap_overflow(block: dict, expected_chrononaut_id: st
         projected_block = projection.canonical_candidate
     except TypeError:
         projected_block = block
-    acceptance = save_correction_domain.evaluate(projected_block, expected_chrononaut_id)
+    # Bei der Importvorschau gilt dieselbe Bindung wie für den normalen Ladeweg.
+    acceptance = save_correction_domain.evaluate(projected_block, expected_chrononaut_id, for_import=for_import)
     if acceptance.accepted:
         return False
     if acceptance.binding_errors:
         return False
     return any(e.check in STRUCTURAL_CAP_OVERFLOW_CHECKS for e in acceptance.structure.errors)
+
+
+def _drift_best_effort_allowed(best_block: dict) -> bool:
+    """Ein allein durch textgleiche Kopien zu langer Notizbestand darf
+    einen frischen, korrekten Entwurf beim Wiedereinstieg nicht verdraengen.
+    Weder alte noch neu erzeugte Korrekturakten automatisch umschreiben."""
+    return save_correction_domain.notes_cap_repair(best_block) is None
 
 
 def resume_hold_via_structural_best_effort(
@@ -536,6 +566,8 @@ def resume_hold_via_structural_best_effort(
     if best_block is None:
         return None
     if not has_residual_structural_cap_overflow(best_block, char_id):
+        return None
+    if not _drift_best_effort_allowed(best_block):
         return None
     return mark_adopted(run_dir, repair_key, adopted_block=best_block, best_effort=True)
 
@@ -1184,13 +1216,21 @@ def send_correction_turn(
     t0 = time.monotonic()
     try:
         if table is not None:
+            # ZR3330-Save-Haertung: die bereits reservierte `request_id` (oben, `request_
+            # ledger.begin`/`commit_authorized_retry`) IM SELBEN Schreib-
+            # vorgang wie der sl_log-Append ueber das bestehende `gm_
+            # request_id`-Feld mitgeben (`store.submit_to_sl` persistiert es
+            # bereits im selben Append + `persist()`-Write, s. dortiger
+            # Docstring) -- KEINE nachtraegliche zweite Speicherung noetig.
             if gm_output_limit is not None:
                 result = store.submit_to_sl(
                     table, participant, gm_transport, turn_idx, outgoing_text,
-                    output_limit_tokens=gm_output_limit,
+                    output_limit_tokens=gm_output_limit, gm_request_id=request_id,
                 )
             else:
-                result = store.submit_to_sl(table, participant, gm_transport, turn_idx, outgoing_text)
+                result = store.submit_to_sl(
+                    table, participant, gm_transport, turn_idx, outgoing_text, gm_request_id=request_id,
+                )
         elif gm_output_limit is not None:
             result = gm_transport.turn(turn_idx, outgoing_text, output_limit_tokens=gm_output_limit)
         else:
@@ -2664,9 +2704,43 @@ def has_resumable_group_hold(
             continue
         if not has_residual_structural_cap_overflow(best_block, char_id):
             continue
+        if is_drift_case and not _drift_best_effort_allowed(best_block):
+            continue
         if member_repair_keys is not None and record.get("repair_key") not in member_repair_keys:
             continue
         return True
+    return False
+
+
+def has_terminal_group_hold_record(run_dir: str | Path, table_id: str, section_id: str) -> bool:
+    """ZR3330-Save-Haertung: rein lesendes Praedikat -- existiert fuer `table_id`/
+    `section_id` IRGENDEIN Gruppenkorrektur-Record im terminalen Zustand
+    `STATE_HOLD` (unabhaengig von `last_reason`, unabhaengig davon, ob er
+    ueber `has_resumable_group_hold` adoptierbar waere)? Anders als `has_
+    resumable_group_hold` geht es hier NICHT um "kann dieser Record jetzt
+    best-effort uebernommen werden", sondern nur um die blosse Tatsache
+    "eine Korrekturakte fuer diese Section ist bereits terminal entschieden".
+    Einziger Aufrufer: `core.runtime.py`s `_legacy_entry_is_correction_side_
+    channel`-Praedikat (injiziert in `_section_completion_recovery.find_
+    recoverable_entry`) -- unterscheidet dort einen echten vor-R12-Legacy-
+    Eintrag (kann NIE mit einer fuer dieselbe Section bereits bestehenden
+    Korrekturakte koexistieren) von einem Korrektur-Seitenkanal-Eintrag
+    (`send_correction_turn`, schreibt OHNE `section_id`/`origin_raw_input`
+    -- genau DIESER Record ist die Akte, die hier gefunden wird)."""
+    records_dir = Path(run_dir) / "save_corrections"
+    if not records_dir.is_dir():
+        return False
+    for path in sorted(records_dir.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("table_id") != table_id or record.get("section_id") != section_id:
+            continue
+        if record.get("state") == STATE_HOLD:
+            return True
     return False
 
 
@@ -3017,7 +3091,19 @@ def pursue_group_save_correction(
                 })
         else:
             restored_from_adopted = False
+            # ZR3330-Save-Haertung: die `persona_key`s, deren bereits ADOPTIERTER
+            # Block in DIESER Iteration aus dem Korrekturdatensatz
+            # zurueckgespielt wurde -- noetig, um direkt NACH dem idempotenten
+            # Replay-`complete_section`-Aufruf unten zu erkennen, ob GENAU
+            # dieser laengst abgeschlossene Kandidat unter den AKTUELL
+            # geltenden Regeln (z.B. ein neuerer, strengerer Export-/
+            # Bindungscheck) nicht mehr besteht.
+            restored_from_adopted_pks: set[str] = set()
             restored_best_effort = False
+            # ZR3330-Save-Haertung: GENAU die
+            # Mitglieder, deren zurueckgespielter Kandidat best-effort war --
+            # s. Aufruf von `store.complete_section` weiter unten.
+            restored_best_effort_pks: set[str] = set()
             # F1-NACHZUG (ZR-R9-PR3316-PREMERGE-NACHZUG-20261122, GROUP-
             # REVIEW.md F1): die aktive Abschlussautorität bindet den
             # ORIGINAL-Snapshot GENAU HIER -- beim allerersten Betreten
@@ -3162,6 +3248,7 @@ def pursue_group_save_correction(
                         # `complete_section`-Pruefung sichtbar gemacht.
                         harvested[pk] = record["adopted_block"]
                         restored_from_adopted = True
+                        restored_from_adopted_pks.add(pk)
                         if record.get("best_effort"):
                             # R4-STARTFRESH: ein zurueckgespielter Best-
                             # Effort-Kandidat (s. unten) braucht denselben
@@ -3171,6 +3258,16 @@ def pursue_group_save_correction(
                             # unten ihn faelschlich erneut als `missing`
                             # zurueckmelden.
                             restored_best_effort = True
+                            # ZR3330-Save-Haertung: der Bypass gilt NUR fuer GENAU dieses
+                            # zurueckgespielte Mitglied -- ein ANDERES, noch
+                            # unverarbeitetes/gehaltenes Mitglied in
+                            # `harvested` (z.B. weiterhin HOLD via
+                            # `structural_cap_overflow_silent_trace_loss`)
+                            # darf durch As Rettung KEINEN unzulaessigen
+                            # Block geschrieben bekommen -- s. `store.
+                            # complete_section`s additives `best_effort_
+                            # pks` weiter unten.
+                            restored_best_effort_pks.add(pk)
                     continue
                 original_block = harvested.get(pk)
                 acceptance = save_correction_domain.evaluate(original_block, char_id)
@@ -3242,8 +3339,35 @@ def pursue_group_save_correction(
                     # ungenutzt zu verwerfen (s. Modulkommentar oben).
                     harvest_completion = store.complete_section(
                         lobby, table, section_id, harvested, states_dir, today, harvest_validator, persona_state_store,
-                        best_effort=restored_best_effort, prev_ref_override=prev_ref_override,
+                        best_effort=restored_best_effort, best_effort_pks=frozenset(restored_best_effort_pks),
+                        prev_ref_override=prev_ref_override,
                     )
+                    # ZR3330-Save-Haertung: ein zurueckgespielter `adopted_
+                    # block` ist eine HISTORISCHE Tatsache (unter den zum
+                    # Adoptionszeitpunkt geltenden Regeln akzeptiert) -- keine
+                    # Garantie, dass er unter AKTUELL geltenden Regeln (z.B.
+                    # einem neueren, strengeren Export-/Bindungscheck wie dem
+                    # verwaisten-aktive-Referenz-/Dopplungs-Check) weiterhin
+                    # besteht. Besteht er NICHT mehr (`pk` bleibt trotz
+                    # Replay in `missing`), wuerde diese `while`-Schleife
+                    # beim naechsten Durchlauf GENAU DENSELBEN, bereits
+                    # terminal ADOPTIERTEN Datensatz ERNEUT zurueckspielen --
+                    # derselbe Replay-Reject-Zyklus wiederholt sich dann OHNE
+                    # jeden Modellaufruf und OHNE jeden Fortschritt endlos
+                    # (nachgewiesenes Verhalten: Alternieren zwischen zwei `missing`-
+                    # Mengen). Kontrollierter Halt statt Dauerschleife: der
+                    # bereits terminale ADOPTED-Datensatz bleibt UNVERAENDERT
+                    # (keine nachtraegliche Entwertung einer historisch
+                    # korrekten Adoption, kein neuer `mark_hold` darueber),
+                    # aber die GRUPPE bleibt hier ehrlich `missing` stehen --
+                    # EIN einziger zusaetzlicher `complete_section`-Aufruf,
+                    # keine zwoelf.
+                    if set(restored_from_adopted_pks) & set(harvest_completion.missing):
+                        emit("save_correction_hold", {
+                            "section_id": section_id, "table_id": table.table_id,
+                            "reason": "adopted_block_no_longer_valid",
+                        })
+                        break
                     continue
                 # R4-STARTFRESH (Owner-Vertrag, 2026-10-28, ueberschreibt die
                 # fruehere §C-Formulierung "kein kuenstlicher Erfolg" -- ein
@@ -3636,6 +3760,20 @@ def pursue_group_save_correction(
             break
 
         new_saves = harvest_extractor(outcome.text or "", cid_to_pk)
+        # Die empfangene Antwort bleibt belegt. Vor der ersten Übernahme
+        # alle angeforderten Blöcke prüfen, auch für den Korrekturspeicher.
+        try:
+            for c in candidates:
+                json.dumps(new_saves.get(c["persona_key"]), ensure_ascii=False).encode("utf-8")
+        except (ValueError, TypeError):
+            reason = "Korrekturantwort nicht als UTF-8-JSON speicherbar."
+            for c in candidates:
+                mark_hold(run_dir, c["repair_key"], reason=reason)
+            _clear_open_round_best_effort(run_dir, table.table_id, section_id)
+            emit("save_correction_hold", {
+                "section_id": section_id, "table_id": table.table_id, "reason": reason,
+            })
+            break
         # G02/SC06 (W54-Fix): der (unveraenderte, injizierbare)
         # `harvest_extractor` selbst bleibt verlustbehaftet ('erster
         # gewinnt' bei gleicher save_id, s. `saves.harvest_from_debrief`)
@@ -3711,12 +3849,40 @@ def pursue_group_save_correction(
                     old_block, new_block, error_paths, structural_cap_paths=structural_cap_paths,
                 )
                 if drift:
-                    mark_hold(run_dir, c["repair_key"], reason="unjustified_semantic_drift")
+                    mark_hold(run_dir, c["repair_key"], reason="unjustified_semantic_drift", original_block=old_block)
                     emit("save_correction_hold", {
                         "section_id": section_id, "table_id": table.table_id,
                         "persona_key": pk, "reason": "unjustified_semantic_drift",
                     })
                     continue  # alten (ungueltigen) Stand NICHT durch die gedriftete Antwort ersetzen
+                # ZR3330-Save-Haertung ("overflow_2 -> missing_trace"): `detect_unjustified_drift`
+                # sieht naturgemaess nur UNBESTELLTE Zusatzaenderungen, keine
+                # stillschweigend UNTERLASSENEN Spuren -- diese zusaetzliche,
+                # ENG auf denselben Cap-Overflow begrenzte Pruefung faengt
+                # genau den stillen Verlust ab, den eine inkonsistente
+                # Teilabdeckung (manche entfallene Hooks notiert, ein ANDERER
+                # GENAUSO entfallener nicht) anzeigt. Veralteter Stand
+                # berichtigt (ZR3330-Save-Haertung): es gibt KEINE Ausnahme fuer eine konsequente reine
+                # Kuerzung ganz OHNE jede Notiz mehr -- JEDER entfallene Hook
+                # ohne eindeutige Deckung zaehlt als stiller Verlust, auch
+                # wenn das ALLE entfallenen Hooks gleichermassen betrifft (s.
+                # Funktionsdocstring "zero/same_hook"). KEIN neuer
+                # Zustand, KEINE zusaetzliche Schleife -- derselbe `mark_
+                # hold`-Pfad wie beim Drift-Fund oben, nur mit eigener,
+                # ehrlicher Kategorie.
+                silent_trace_loss = save_correction_domain.detect_structural_cap_overflow_silent_trace_loss(
+                    old_block, new_block, structural_cap_paths,
+                )
+                if silent_trace_loss:
+                    mark_hold(
+                        run_dir, c["repair_key"], reason="structural_cap_overflow_silent_trace_loss",
+                        original_block=old_block,
+                    )
+                    emit("save_correction_hold", {
+                        "section_id": section_id, "table_id": table.table_id,
+                        "persona_key": pk, "reason": "structural_cap_overflow_silent_trace_loss",
+                    })
+                    continue  # alten (ungueltigen) Stand NICHT durch die lueckenhafte Antwort ersetzen
             # ZR3330 (00_AUFTRAG.md, Gastnachlieferung): dieselbe optionale
             # (duck-typed) `validate_lineage`-Pruefung wie `core.runtime.
             # SectionRuntime.finalize`/`core.store._validate_harvest` (s.

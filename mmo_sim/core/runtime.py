@@ -2338,10 +2338,287 @@ class SectionRuntime:
             Spiegel-Drift)."""
             return save_command_entry_matches(entry, self.table.leader, self.completion_fallback)
 
+        def _legacy_entry_is_correction_side_channel(entry: dict) -> bool:
+            """ZR3330-Save-Haertung: unterscheidet einen echten vor-R12-
+            Legacy-Eintrag von einem per `save_correction.send_correction_
+            turn` geschriebenen Korrektur-Seitenkanal-Eintrag -- beide
+            tragen weder `section_id` noch `origin_raw_input`, s. `core.
+            _section_completion_recovery.find_recoverable_entry`s injizierter
+            Parameter gleichen Namens. Erster Filter: existiert fuer GENAU
+            diese `section_id` bereits eine terminal gehaltene Korrekturakte
+            (`save_correction.has_terminal_group_hold_record`)?
+
+            ZR3330-Save-Haertung (`retry.unbound_after_hold`): dieser Tisch+Abschnitt-Filter allein
+            bindet NICHT den konkreten Eintrag -- er ersetzt lediglich den
+            Beleg fuer Tisch+Abschnitt, nicht den Beleg fuer GENAU DIESEN
+            Eintrag. Ein voellig fremder, unabhaengig (z.B. direkt per
+            `core.store.submit_to_sl`, OHNE `save_correction.send_
+            correction_turn`) eingefuegter markertragender Eintrag ohne
+            jede eigene Korrekturbindung wuerde sonst als der Seitenkanal-
+            Eintrag EINER laengst (fuer eine ANDERE Generation/einen
+            ANDEREN Versuch) gehaltenen Akte durchgehen, sobald irgendeine
+            terminale Akte fuer diese Section existiert -- unabhaengig vom
+            tatsaechlichen Inhalt dieses konkreten Eintrags.
+
+            ZR3330-Save-Haertung: muss positiv an Person, Abschnitt und
+            Vorgaengergeneration binden (`attack_s2_turnidx_
+            enum`/`attack_s2_turnidx_directly_observable`/`attack_s2_
+            person_borrow`/`attack_s2_person_borrow_e2e`). Die vorherige
+            Fassung band an `bound_record.turn_idx == entry.
+            turn_idx` UND `bound_record.result_text == entry.content` --
+            BEIDE Werte sind spielerbeobachtbar, KEIN Geheimnis: `turn_idx`
+            ist `len(table.sl_log)` zum Konstruktionszeitpunkt (`core.
+            runtime.py:288`), zusaetzlich im Klartext NEBEN `content` im
+            SELBEN sl_log-Eintrag ueber `store.persona_view` (jedes
+            Mitglied) ausgegeben -- 21 Kandidaten reichten, kein Raten noetig
+            (direkt ablesbar). Der Docstring behauptete faelschlich "die
+            interne, nie angezeigte turn_idx-Generation" -- das ist auf
+            Codeebene falsch, hier endgueltig richtiggestellt: `turn_idx`
+            wird unten WEITERHIN gelesen, aber NUR noch als Teil der
+            Request-IDENTITAET (gehoert der aufgeloeste Ledger-Record
+            ueberhaupt zu DIESER Operation?), NIE als alleiniger
+            Authentizitaetsanker.
+
+            Zusaetzlich akzeptierte die Schleife JEDES aktuelle Mitglied mit
+            einer EIGENEN terminalen HOLD-Akte als gleichwertigen Entsperr-
+            Nachweis fuer die GESAMTE Section (`attack_s2_person_borrow`):
+            Mitglied Bs eigene, voellig unabhaengig gehaltene Akte entsperrte
+            Mitglied As kontrolliert gehaltenen Abschnitt, sobald IRGENDEIN
+            Fremdeintrag zufaellig Bs (turn_idx, content)-Paar traf -- der
+            Fremdeintrag selbst wurde nie gegen die Identitaet DES Mitglieds
+            geprueft, dessen Record gerade passte.
+
+            Die jetzige Bindung ruht auf vertrauenswuerdigem Serverzustand
+            statt auf vom Fremdeintrag frei mitgebrachten, beobachtbaren
+            Feldern (Vorbild: `save_correction._verify_legacy_provenance`,
+            dieselbe Durable-Erfolgs-/Identitaetspruefung, hier NICHT per
+            Parallel-Sonderlogik nachgebaut, sondern aus denselben bereits
+            bestehenden Bausteinen zusammengesetzt):
+
+              1. Ueber ALLE AKTUELL am Tisch sitzenden Mitglieder (`save_
+                 correction.group_member_repair_keys` -- bindet Person,
+                 ein fremder/abgegangener `char_id` zaehlt nicht) werden
+                 NUR die mit einer terminalen HOLD-Akte (`STATE_HOLD`)
+                 betrachtet.
+              2. Fuer JEDE dieser Akten MUSS `last_request_id` auf einen
+                 Ledger-Record aufloesen, der (a) DURABEL ERFOLGREICH ist
+                 (`state in ("received", "accounted")` UND `error is None`
+                 UND `result_text is not None` -- DIESELBE Erfolgsprobe wie
+                 `request_ledger.find_durable_result`/`_verify_legacy_
+                 provenance`s R12-W76-Zusatz; ein `finish_error`-Record
+                 bucht `state="accounted"` TROTZ gesetztem `error` --
+                 `state` allein, wie zuvor, reicht NICHT), (b) zu GENAU
+                 dieser Operation gehoert (`table_id`/`section_id`/`role ==
+                 save_correction.ROLE_GROUP`/`participant == table.leader`
+                 -- der Leader ist beim Gruppenpfad IMMER der technische
+                 Absender, s. `save_correction.pursue_group_save_
+                 correction`s `send_correction_turn(..., participant=table.
+                 leader, ...)`; die tatsaechlich BETROFFENE Figur bleibt
+                 ueber den jeweiligen `repair_key`/`char_id` DIESER Akte
+                 gebunden, NICHT ueber das Ledger-`participant`-Feld, das
+                 fuer eine ganze Korrekturrunde geteilt wird). Eine Akte,
+                 deren `last_request_id` fehlt/nicht aufloest/nicht zu
+                 dieser Operation gehoert/nicht durabel erfolgreich ist,
+                 macht die GESAMTE Zuordnung sofort unaufloesbar -- `False`
+                 (zweimal ungebundenes Tor muss bei unaufloesbarer
+                 Zuordnung halten). Eine fremde, selbst ungeprueft
+                 ignorierte Akte darf NIE stillschweigend uebergangen werden,
+                 nur weil eine ANDERE, aktuell gehaltene Akte zufaellig
+                 passt.
+              3. ALLE so aufgeloesten Akten MUESSEN auf EXAKT DENSELBEN
+                 `last_request_id` zeigen (widerspruchsfrei -- derselbe
+                 Ledger-Record traegt EINEN `turn_idx`/`result_text`, jede
+                 Akte derselben Korrekturrunde teilt ihn sich bereits
+                 legitim, s. `pursue_group_save_correction`: EIN `send_
+                 correction_turn`-Aufruf pro Runde, `record_correction_
+                 received` fuer ALLE Kandidaten dieser Runde mit demselben
+                 `request_id`). Zeigen aktuell gehaltene Akten auf
+                 VERSCHIEDENE Requests (z.B. Mitglied A aus einer eigenen,
+                 frueheren Runde, Mitglied B aus einer voellig unabhaengigen
+                 spaeteren Runde), ist die Zuordnung unaufloesbar/
+                 widerspruechlich -- `False`, GENAU der Mitglied-Leihe-Fall.
+              4. Erst DANN wird `turn_idx`/`result_text` dieses EINEN
+                 Ledger-Records gegen `entry`s `turn_idx`/`content`
+                 geprueft (Request-Identitaet, s.o.) -- UND zusaetzlich
+                 `content_sha256`/`content_chars` gegen den exakten UTF-8-
+                 Hash/die Laenge von `entry.get("leader_message")`
+                 (derselbe Server-generierte, in `request_ledger.begin`
+                 VOR dem Versand gebundene Anker wie in `_request_binding_
+                 error` oben -- zusaetzliche Bindungsdimension, kein
+                 Ersatz fuer Schritt 1-3).
+
+            Keine neuen persistierten Felder -- `last_request_id`, `repair_
+            key`/`char_id`, `turn_idx`/`result_text`/`content_sha256`/
+            `content_chars`/`error`/`role`/`participant` existieren bereits
+            alle durabel."""
+            if entry.get("origin_raw_input") is not None:
+                return False
+            if not save_correction.has_terminal_group_hold_record(
+                self.lobby.run_dir, self.table.table_id, section_id,
+            ):
+                return False
+            content = entry.get("content")
+            if not isinstance(content, str) or not content:
+                return False
+            entry_turn_idx = entry.get("turn_idx")
+            entry_leader_message = entry.get("leader_message") or ""
+            entry_leader_message_hash = hashlib.sha256(entry_leader_message.encode("utf-8")).hexdigest()
+            held_bound_records: list[tuple[str, dict]] = []
+            for repair_key in save_correction.group_member_repair_keys(self.table, section_id):
+                held_record = save_correction.load_record(self.lobby.run_dir, repair_key)
+                if held_record is None or held_record.get("state") != save_correction.STATE_HOLD:
+                    continue
+                bound_request_id = held_record.get("last_request_id")
+                if not isinstance(bound_request_id, str) or not bound_request_id:
+                    return False
+                bound_record = request_ledger.load_request(self.lobby.run_dir, bound_request_id)
+                if (
+                    bound_record is None
+                    or bound_record.get("table_id") != self.table.table_id
+                    or bound_record.get("section_id") != section_id
+                    or bound_record.get("role") != save_correction.ROLE_GROUP
+                    or bound_record.get("participant") != self.table.leader
+                    or bound_record.get("state") not in ("received", "accounted")
+                    or bound_record.get("error") is not None
+                    or bound_record.get("result_text") is None
+                ):
+                    return False
+                held_bound_records.append((bound_request_id, bound_record))
+            bound_request_ids = {rid for rid, _ in held_bound_records}
+            if len(bound_request_ids) != 1:
+                return False
+            # ZR3330-Save-Haertung (`second_unbound`/`different_request`/`different_
+            # origin`/`different_generation`/`bound_other_origin`/`bound_
+            # other_generation`): fuer GENAU EIN aktuell gehaltenes Mitglied
+            # bindet Inhalts-/Hash-Gleichheit ALLEIN nicht -- ein fremder
+            # Zweiteintrag mit identischem Text/Hash, aber FEHLENDER/FALSCHER
+            # `gm_request_id` darf dann NIE als derselbe bereits bekannte
+            # Korrektur-Seitenkanal-Eintrag durchgehen (sonst uebernimmt die
+            # Wiederaufnahme BLIND einen fremden/ungebundenen Log-Eintrag,
+            # ohne jede zweite, unabhaengige Bestaetigung). Die ID ist dabei
+            # ZUSAETZLICHER Zuordnungsschluessel, kein Ersatz -- selbst bei
+            # exakt passender ID bleibt ein Widerspruch bei Absender
+            # (`origin_persona_key`, beim Gruppenpfad IMMER der Leader) oder
+            # urspruenglicher Generationserwartung (`expected_prev_ref_by_
+            # member`, von `send_correction_turn` nie gesetzt) ein Fund.
+            # Sobald ZWEI ODER MEHR tatsaechlich gehaltene Mitglieder
+            # UNABHAENGIG voneinander (je ueber den eigenen, durabel
+            # persistierten `repair_key`) auf GENAU DIESELBE, bereits oben
+            # geprueft erfolgreiche Anfrage zeigen, ist die urspruengliche
+            # Zuordnung bereits durch diese gegenseitige Bestaetigung
+            # eindeutig rekonstruierbar ("Fuer echte
+            # Altstaende ohne ID explizit belegen, wann die urspruengliche
+            # Zuordnung eindeutig rekonstruierbar ist") -- eine ECHTE,
+            # widerspruchsfreie gemeinsame Korrekturrunde (Regressionstest
+            # `test_shared_group_round_with_two_consistently_held_members_
+            # is_still_recognized_as_side_channel`) darf dadurch NICHT
+            # zusaetzlich an das eigene `gm_request_id`-Feld GENAU DIESES
+            # Log-Eintrags gebunden werden.
+            # ZR3330-Save-Haertung (`r5_to_target_solo`/`target_to_target_
+            # two_dup`): `require_entry_level_binding = len(held_bound_
+            # records) < 2` bindet die Strenge an die blosse ANZAHL
+            # gehaltener Akten -- die Zahl der gehaltenen Akten allein
+            # unterscheidet diese Faelle nicht. Bei GENAU EINER gehaltenen
+            # Akte (Solo-Tisch) war das
+            # zu STRENG fuer einen ECHTEN Altstand OHNE jede ID (die
+            # Akte selbst traegt zufaellig `held=1`, obwohl `entry` der
+            # EINZIGE jemals geschriebene Beleg ist -- `r5_to_target_
+            # solo`). Bei ZWEI gehaltenen Akten (Gruppentisch) war das
+            # zu LAX fuer einen ID-losen ZUSATZeintrag, wenn das ORIGINAL
+            # bereits GEBUNDEN im Log steht (`target_to_target_two_dup`).
+            #
+            # Der eigentliche Schluessel (binde an das
+            # KONKRETE Ereignis): existiert IRGENDWO SONST im Log (nicht
+            # `entry` selbst, das als JUENGSTER Eintrag gepflegt wird, s.
+            # `_section_completion_recovery.find_recoverable_entry`) bereits
+            # ein Eintrag, der `gm_request_id == bound_request_id` traegt --
+            # ein bereits GEBUNDENES Original? Dann ist `entry` entweder
+            # GENAU dieses Original selbst (dann greift die exakte
+            # Gleichheitspruefung unten ohnehin direkt) ODER ein SPAETERER,
+            # zusaetzlicher Log-Eintrag NEBEN einem bereits gebundenen
+            # Original -- und ein solcher Zusatzeintrag darf NIEMALS ueber
+            # eine lose Akzeptanz (ID fehlt/None) durchgehen, unabhaengig
+            # von der Mitgliederzahl. Existiert dagegen KEIN anderer
+            # Log-Eintrag mit dieser ID (echter Altstand, dessen gesamter
+            # Log nie eine ID gebunden hat), ist `entry` der einzige
+            # jemals geschriebene Beleg fuer diese Anfrage -- ein fehlendes
+            # `gm_request_id` (None) ist dann KEIN Widerspruch, sondern
+            # genau die erwartete Form eines echten, vor der ID-Bindung
+            # liegenden Altstands (fuer echte Altstaende
+            # ohne ID ... wann die urspruengliche Zuordnung eindeutig
+            # rekonstruierbar ist). Eine WIDERSPRECHENDE Fremd-ID (weder
+            # `None` noch `bound_request_id`) bleibt in BEIDEN Faellen ein
+            # Fund -- diese Lockerung betrifft ausschliesslich den
+            # fehlenden (`None`) Fall.
+            for bound_request_id, bound_record in held_bound_records:
+                if not (
+                    bound_record.get("turn_idx") == entry_turn_idx
+                    and bound_record.get("result_text") == content
+                    and bound_record.get("content_sha256") == entry_leader_message_hash
+                    and bound_record.get("content_chars") == len(entry_leader_message)
+                ):
+                    continue
+                # Absender- und Generations-Zuordnung sind UNABHAENGIG von der
+                # Mitgliederzahl verpflichtend: ein Zweiteintrag mit fremder
+                # Urheberschaft (`origin_persona_key` != Leader) oder einer von
+                # `send_correction_turn` nie gesetzten Generationserwartung
+                # (`expected_prev_ref_by_member` != None) ist IMMER ein Fund und
+                # darf nie BLIND als bekannter Seitenkanal-Eintrag uebernommen
+                # werden -- auch nicht bei zwei gegenseitig bestaetigenden
+                # Mitgliedern.
+                if not (
+                    entry.get("origin_persona_key") == self.table.leader
+                    and entry.get("expected_prev_ref_by_member") is None
+                ):
+                    continue
+                original_already_bound_elsewhere = any(
+                    other is not entry and other.get("gm_request_id") == bound_request_id
+                    for other in self.table.sl_log
+                )
+                if original_already_bound_elsewhere:
+                    if entry.get("gm_request_id") != bound_request_id:
+                        continue
+                else:
+                    if entry.get("gm_request_id") not in (None, bound_request_id):
+                        continue
+                    # ZR3330-Save-Haertung (`r5_solo_dup`/`r5_two_dup`): bis
+                    # hierher ist bekannt, dass KEIN Log-Eintrag irgendwo im
+                    # Log bereits literal an `bound_request_id` gebunden ist
+                    # (sonst griffe der `if`-Zweig oben) -- ein fehlendes
+                    # `gm_request_id` wurde daraus bisher auf GENAU EIN
+                    # Ereignis geschlossen. Eine gemeinsame Anfrage kann aber
+                    # mehrere Akten haben: die interne Schnittstelle kann
+                    # NEBEN dem echten Original eine ZWEITE, ebenfalls ID-lose
+                    # Logposition mit identischer Anfrage/Antwort/Turnnummer
+                    # ergaenzen, OHNE Akte oder Ledger direkt zu aendern.
+                    # Zwei identische ID-lose Logpositionen sind dennoch ZWEI
+                    # Vorkommen -- fuer die VOLLSTAENDIGE bestehende
+                    # Belegkette wird deshalb gezaehlt, wie viele Eintraege im
+                    # Log ueberhaupt als "dasselbe Ereignis" infrage kommen
+                    # (gleiche Turnnummer/Inhalt/Leader-Botschaft, `gm_
+                    # request_id` kompatibel mit `None`/`bound_request_id`).
+                    # Nur bei GENAU EINEM solchen Kandidaten ist die
+                    # urspruengliche Zuordnung eindeutig rekonstruierbar --
+                    # bei Mehrdeutigkeit haelt dieser Fund, OHNE echte
+                    # Altbestaende (solo/two, bei denen wirklich nur EIN
+                    # Logeintrag je existiert) zu beeintraechtigen.
+                    idless_candidates = [
+                        other for other in self.table.sl_log
+                        if other.get("gm_request_id") in (None, bound_request_id)
+                        and other.get("turn_idx") == entry_turn_idx
+                        and other.get("content") == content
+                        and (other.get("leader_message") or "") == entry_leader_message
+                    ]
+                    if len(idless_candidates) != 1:
+                        continue
+                return True
+            return False
+
         recoverable, hold_reason = _section_completion_recovery.find_recoverable_entry(
             self.table.sl_log, section_id, self.table.table_id, self.marker,
             completion_marker_matches, request_binding_error=_request_binding_error,
             entry_matches=_entry_matches,
+            legacy_entry_is_correction_side_channel=_legacy_entry_is_correction_side_channel,
         )
         # ZR3330 Fix A (00_AUFTRAG.md A, 01_PRUEFUNG.md A): ein gefundener
         # Recovery-Kandidat, dessen `content` eine kanonische Protokoll-
@@ -2401,6 +2678,36 @@ class SectionRuntime:
                         except store.CurrentSaveUnavailableError:
                             _own_state_reliable = False
                     if not lineage_check(_blk, _own_current, own_state_reliable=_own_state_reliable):
+                        recoverable = None
+                        break
+        if recoverable is not None:
+            # ZR3330-Save-Haertung: GENAU dasselbe Muster wie der `validate_lineage`-
+            # Block direkt oberhalb -- ein durabel gebundener, marker-
+            # tragender Kandidat, dessen Inhalt eine fuer DIESE Section
+            # bereits terminal gehaltene Korrektur (`structural_cap_
+            # overflow_silent_trace_loss`/`unjustified_semantic_drift`)
+            # UNVERAENDERT wiederholt, darf NICHT bei JEDEM Neuladen erneut
+            # als "recoverable" an `finalize` gereicht werden -- sonst haengt
+            # die Runde dauerhaft in derselben Ablehnung fest (0 neue
+            # Eingaben/0 SL-Aufrufe fuer einen echten neuen Versuch, selbst
+            # wenn der naechste `!save` einen tatsaechlich sauberen Entwurf
+            # traegt -- der kaeme nie zum Zug). Als `(None, None)`-aequivalent
+            # (recoverable=None) faellt der Aufruf in den normalen Spielweg
+            # durch, die Turn-Schleife akzeptiert dann frische Eingaben.
+            recurrence_check = getattr(self.harvest_validator, "validate_not_recurring_rejected_hold", None)
+            if recurrence_check is not None:
+                _recoverable_cid_to_pk = self.table.chrononaut_id_to_persona()
+                _recoverable_harvested = self.harvest_extractor(
+                    recoverable.get("content") or "", _recoverable_cid_to_pk,
+                )
+                for _pk, _blk in _recoverable_harvested.items():
+                    _char_id = self.table.chrononaut_ids.get(_pk)
+                    if _char_id is None:
+                        continue
+                    if not recurrence_check(
+                        _blk, run_dir=self.lobby.run_dir, table_id=self.table.table_id,
+                        section_id=section_id, char_id=_char_id,
+                    ):
                         recoverable = None
                         break
         if hold_reason is not None:

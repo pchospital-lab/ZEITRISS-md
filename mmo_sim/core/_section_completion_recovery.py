@@ -59,6 +59,7 @@ def find_recoverable_entry(
     marker_matches: Callable[[str, str, str, str], bool],
     *, request_binding_error: RequestBindingCheck | None = None,
     entry_matches: EntryMatchCheck | None = None,
+    legacy_entry_is_correction_side_channel: EntryMatchCheck | None = None,
 ) -> tuple[dict | None, str | None]:
     """Liefert `(entry, hold_reason)` -- s. Moduldocstring fuer die drei
     moeglichen Kombinationen.
@@ -113,6 +114,30 @@ def find_recoverable_entry(
     if not matched and entry_matches is not None:
         matched = entry_matches(entry)
     if not matched:
+        return None, None
+    if (
+        entry_section is None and legacy_entry_is_correction_side_channel is not None
+        and legacy_entry_is_correction_side_channel(entry)
+    ):
+        # ZR3330-Save-Haertung: ein per `core.save_correction.
+        # send_correction_turn` geschriebener Korrektur-Seitenkanal-Eintrag
+        # (`store.submit_to_sl` OHNE `section_id`/`origin_raw_input`, exakt
+        # dasselbe Muster wie in `find_pending_leader_export`)
+        # sieht STRUKTURELL genauso aus wie ein echter vor-R12-Legacy-
+        # Eintrag (Schritt 5 unten) -- enthaelt sein Inhalt aber zufaellig
+        # den Abschlussmarker (z.B. weil die abgelehnte Korrekturantwort
+        # selbst einen Markertext trug), wuerde Schritt 5 DAUERHAFT denselben
+        # HOLD liefern -- 0 Eingaben/0 SL-Aufrufe fuer immer, OHNE dass je
+        # ein neuer, GENUINER `!save` den Abschnitt erreichen kann (der
+        # Aufrufer prueft NUR `sl_log[-1]`, und ohne neuen Turn haengt genau
+        # dieser Eintrag dort fuer immer). Der Aufrufer (`core.runtime.py`)
+        # erkennt diesen Fall NICHT ueber ein neues Schema-Feld, sondern rein
+        # lesend ueber eine bereits bestehende, fuer GENAU diese Section
+        # durabel persistierte Korrekturakte (s. injizierte Pruessfunktion) --
+        # ein echter Alt-Legacy-Eintrag kann NIE mit einer solchen Akte
+        # koexistieren (die Korrekturakte entsteht erst lange NACH jedem
+        # vor-R12-Altbestand). `(None, None)`: normaler Spielweg, ein
+        # GENUINER neuer `!save` erreicht wieder einen frischen GM-Turn.
         return None, None
     if entry_section is None:
         # AR2 (Teil C): ein Legacy-Eintrag OHNE jede Section-Bindung ist per
@@ -252,7 +277,41 @@ def find_pending_leader_export(
         if entry_section not in (section_id, None):
             continue
         raw_input = entry.get("origin_raw_input")
-        if raw_input is not None and is_explicit_save_command(raw_input):
+        if raw_input is None:
+            # ZR3330-Save-Haertung: VORHER wurde ein Korrektur-Seitenkanal-
+            # Eintrag (s.u.) nur UEBERSPRUNGEN -- ein zuvor gefundener
+            # Kandidat (z.B. ein NATUERLICHER, nicht als explizites Save-
+            # Kommando erkannter Freitextzug, dessen `content` zufaellig
+            # einen Save trug) blieb dadurch unveraendert bestehen, OBWOHL
+            # GENAU dieser Seitenkanal-Eintrag beweist, dass eine komplette
+            # Korrekturschleife fuer die Abstammung dieses Kandidaten bereits
+            # gelaufen UND (terminal gehalten ODER ersetzt) ist -- der
+            # Kandidat ist dann NIE mehr "noch nicht uebernommen gezeigt",
+            # sondern bereits abschliessend beurteilt. Ein weiterhin als
+            # `pending` behandelter Vor-Korrektur-Kandidat wuerde jeden
+            # neuen `!save` dauerhaft auf den (ggf. laengst gehaltenen)
+            # ALTEN Entwurf zurueckwerfen (0 neue GM-/Correction-Calls,
+            # Dauerblockade). Der Kandidat wird deshalb hier EBENSO
+            # invalidiert wie bei einer echten neuen freien Aktion weiter
+            # unten (zweite Schleife) -- ein GENUINER, SPAETERER freier
+            # Leaderzug (mit eigenem `origin_raw_input`) bleibt davon
+            # unberuehrt weiterhin waehlbar.
+            candidate, candidate_idx = None, -1
+            # ZR3330-Save-Haertung: ein
+            # Eintrag OHNE `origin_raw_input` stammt NICHT aus einem
+            # genuinen freien Leaderzug -- jeder echte Turn traegt den
+            # rohen Originaltext (`core.runtime.SectionRuntime.submit`
+            # setzt ihn immer). Das ist ein interner Korrektur-Seitenkanal-
+            # Eintrag (`core.save_correction.send_correction_turn` schreibt
+            # ueber `store.submit_to_sl` OHNE diese Felder) -- ein dort
+            # bereits GEHALTENER (HOLD/Drift/stiller Spurverlust) Kandidat
+            # darf diesen PRE-SEND-Uebernahmepfad nicht als vermeintlich
+            # frischen freien Export erreichen, sonst wuerde die bewusste
+            # Ablehnung der Korrekturschleife hier unbemerkt umgangen und
+            # ein erneuter `!save` haette keinen Weg zu einem frischen
+            # Versuch.
+            continue
+        if is_explicit_save_command(raw_input):
             continue
         if not harvest_own_export(entry):
             continue

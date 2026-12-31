@@ -531,6 +531,17 @@ def _publication_reconcile(
     if current is not None and has_catalog_entry and has_figure_save and has_persona_state and has_binding:
         return PersonaCreationOutcome(persona_key, "already_ready", chrononaut_id=chrononaut_id)
 
+    try:
+        if current is None:
+            core_store.preflight_current_save(run_dir, persona_key, final_save, ps_store, states_dir)
+        elif not has_persona_state:
+            core_store.preflight_persona_target(states_dir, persona_key)
+    except core_store.CurrentSaveConflictError:
+        return PersonaCreationOutcome(
+            persona_key, "blocked",
+            reason="Schreibziel fuer den aktuellen Spielstand nicht verfuegbar. Vorgang bleibt offen.",
+        )
+
     if not has_catalog_entry:
         catalog.register(catalog_dir, catalog.CatalogEntry(
             participant_id=persona_key, chrononaut_id=chrononaut_id, persona_key=persona_key,
@@ -1175,14 +1186,6 @@ def _publication_reconcile_additional(
                     "automatischer Erfolg. Vorgang bleibt offen, kein zweiter Modellaufruf."
                 ),
             )
-    # Auftragsbindung JETZT dauerhaft festhalten -- VOR dem ersten
-    # ueberschreibenden Write unten (Register/Figursave/Current). Idempotent
-    # bei Reentry derselben Generation/ID (I/O-Fehler zwischen hier und
-    # `resolve_attempt`).
-    onboarding.record_attempt_claim(
-        onboarding_dir, _additional_creation_pending_key(persona_key),
-        generation=generation, char_id=chrononaut_id,
-    )
     entries = catalog.list_for_participant(catalog_dir, persona_key)
     has_catalog_entry = any(e.chrononaut_id == chrononaut_id for e in entries)
     # IA-1-Nachzug (BRIEF-IA1.md, archiv-resume-nachzug): derselbe geladene
@@ -1202,6 +1205,52 @@ def _publication_reconcile_additional(
     active_now = catalog.active_chrononaut_id(catalog_dir, persona_key)
     has_binding = active_now == chrononaut_id
 
+    if has_binding and not has_persona_state:
+        try:
+            core_store.preflight_persona_target(states_dir, persona_key)
+        except core_store.CurrentSaveConflictError:
+            return PersonaCreationOutcome(
+                persona_key, "blocked", reason="Persona-Ziel nicht verfuegbar. Vorgang bleibt offen.",
+            )
+
+    # Vor Claim und Registrierung pruefen, wenn die Zusatzfigur wirklich
+    # aktiviert werden soll. Eine gesperrte Altfigur erlaubt das inaktive Archiv.
+    if not has_binding:
+        try:
+            current = core_store.load_current_save_or_raise(run_dir, persona_key, ps_store, states_dir)
+        except core_store.CurrentSaveUnavailableError as e:
+            return PersonaCreationOutcome(
+                persona_key, "blocked",
+                reason=(
+                    "Current-Save-Autoritaet der bisherigen aktiven Figur gerade nicht strengt "
+                    f"lesbar -- unklar, keine Aktivierung ohne geklaerten Stand: {e}"
+                ),
+            )
+        real_active_id = zeitriss_saves.block_char_id(current) if current is not None else None
+        active_before = real_active_id if real_active_id is not None else active_now
+        locked = False
+        if active_before is not None and active_before != chrononaut_id:
+            locked = (
+                core_store.chrononaut_active_binding(run_dir, active_before)
+                or core_store.chrononaut_open_completion_order(run_dir, active_before)
+            )
+        if not locked:
+            try:
+                core_store.preflight_current_save(run_dir, persona_key, final_save, ps_store, states_dir)
+            except core_store.CurrentSaveConflictError:
+                return PersonaCreationOutcome(
+                    persona_key, "blocked",
+                    reason="Schreibziel fuer den aktuellen Spielstand nicht verfuegbar. Vorgang bleibt offen.",
+                )
+
+    # Auftragsbindung JETZT dauerhaft festhalten -- VOR dem ersten
+    # ueberschreibenden Write unten (Register/Figursave/Current). Idempotent
+    # bei Reentry derselben Generation/ID (I/O-Fehler zwischen hier und
+    # `resolve_attempt`).
+    onboarding.record_attempt_claim(
+        onboarding_dir, _additional_creation_pending_key(persona_key),
+        generation=generation, char_id=chrononaut_id,
+    )
     if has_catalog_entry and has_figure_save and has_binding and has_persona_state:
         return PersonaCreationOutcome(persona_key, "already_ready", chrononaut_id=chrononaut_id)
 
@@ -1222,35 +1271,14 @@ def _publication_reconcile_additional(
             )
         return PersonaCreationOutcome(persona_key, "completed", chrononaut_id=chrononaut_id)
 
-    try:
-        current = core_store.load_current_save_or_raise(run_dir, persona_key, ps_store, states_dir)
-    except core_store.CurrentSaveUnavailableError as e:
-        return PersonaCreationOutcome(
-            persona_key, "blocked",
-            reason=(
-                "Current-Save-Autoritaet der bisherigen aktiven Figur gerade nicht strengt "
-                f"lesbar -- unklar, keine Aktivierung ohne geklaerten Stand: {e}"
-            ),
-        )
     # I4-Nachzug-Parität (`_resolve_real_active_chrononaut_id`): massgeblich
     # ist die real veroeffentlichte Current-Fassung, nicht der ggf.
     # veraltete Katalogzeiger -- bei Abweichung hier konsistent nachgezogen.
-    active_before = active_now
-    if current is not None:
-        real_active_id = zeitriss_saves.block_char_id(current)
-        if real_active_id is not None and real_active_id != active_before:
-            try:
-                catalog.bind_for_section(catalog_dir, persona_key, real_active_id, has_open_section=False)
-            except catalog.ActiveBindingError:
-                pass
-            active_before = real_active_id
-
-    locked = False
-    if active_before is not None and active_before != chrononaut_id:
-        locked = (
-            core_store.chrononaut_active_binding(run_dir, active_before)
-            or core_store.chrononaut_open_completion_order(run_dir, active_before)
-        )
+    if active_before is not None and active_before != active_now:
+        try:
+            catalog.bind_for_section(catalog_dir, persona_key, active_before, has_open_section=False)
+        except catalog.ActiveBindingError:
+            pass
     if locked:
         return PersonaCreationOutcome(
             persona_key, "completed", chrononaut_id=chrononaut_id,

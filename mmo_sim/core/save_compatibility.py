@@ -291,6 +291,14 @@ def attempt_compat_load(
         if outcome.accepted:
             ps_store_cls = _persona_state_store_cls()
             ps_store = ps_store_cls(schema_path=schema_path)
+            try:
+                store.preflight_current_save(run_dir, participant_id, outcome.canonical_block, ps_store, states_dir)
+            except store.CurrentSaveConflictError:
+                # Ein lokaler Zielkonflikt ist behebbar. Die bereits verbuchten
+                # Reparaturrunden bleiben auch beim nächsten Aufruf erhalten.
+                return CompatLoadOutcome(
+                    status="hold", reason="current_save_target_unavailable", repair_rounds_used=rounds_used,
+                )
             onboarding_domain.ensure_participant_persona_state(
                 ps_store, states_dir, participant_id, char_id, outcome.canonical_block,
             )
