@@ -44,6 +44,9 @@ class OnboardingState:
     # `final_save` NICHT durch `harvest_validator.validate_block` lief
     # (Korrekturbudget erschoepft, reiner Schema-Imperfekt, KEINE Drift).
     final_save_best_effort: bool = False
+    # Nur die menschliche Ersterschaffung darf nach einer verhinderten
+    # Publikation eine gebundene Wiederaufnahme hinterlegen.
+    pending_first_publication: str | None = None
 
 
 def _path(onboarding_dir: Path, participant_id: str) -> Path:
@@ -61,7 +64,10 @@ def _load(path: Path) -> OnboardingState | None:
 def _write(path: Path, state: OnboardingState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(state.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
+    data = vars(state).copy()
+    if state.pending_first_publication is None:
+        data.pop("pending_first_publication")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -251,6 +257,9 @@ def complete_with_save(
         )
     state.status = "completed"
     state.final_save = save_block
+    # Die Markierung gehört zu der gerade übernommenen Fassung.
+    state.final_save_best_effort = False
+    state.pending_first_publication = None
     state.pending_step = None
     _write(path, state)
     return state
@@ -286,10 +295,54 @@ def complete_with_save_best_effort(
         )
     state.status = "completed"
     state.final_save = save_block
+    state.pending_first_publication = None
     state.final_save_best_effort = True
     state.pending_step = None
     _write(path, state)
     return state
+
+
+def first_publication_key(
+    participant_id: str, run_dir: Path, save_block: dict, best_effort: bool, *, unbound: bool = False,
+) -> str:
+    """Bindet den genauen Erstsave an Teilnehmer, Speicherort und vorhandene Laufkennung."""
+    import hashlib
+    from ...core import store
+
+    # Vor der ersten Publikation kann die Kennung noch fehlen. Andere
+    # Spieler dürfen sie inzwischen im selben Speicherbereich anlegen.
+    run_id = None if unbound else store._run_id_or_raise(run_dir)
+    payload = json.dumps(
+        [participant_id, str(Path(run_dir).resolve()), run_id, save_block, best_effort],
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+    prefix = "first:" if run_id is None else "bound:"
+    return prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def set_first_publication_pending(
+    onboarding_dir: Path, participant_id: str, run_dir: Path, save_block: dict, *, pending: bool,
+) -> None:
+    from ...core import store
+
+    path = _path(onboarding_dir, participant_id)
+    state = _load(path)
+    if state is None or state.participant_id != participant_id or state.status != "completed":
+        raise ValueError("Kein passender abgeschlossener Erschaffungsdialog.")
+    old = state.pending_first_publication
+    unbound = isinstance(old, str) and old.startswith("first:")
+    key = first_publication_key(
+        participant_id, run_dir, save_block, state.final_save_best_effort, unbound=unbound,
+    )
+    if not store._json_values_equal(state.final_save, save_block) or old not in (None, key):
+        raise ValueError("Abweichende offene Veröffentlichung.")
+    value = key if pending else None
+    if old != value:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        if not (store.write_target_available(path, replace=True) and store.write_target_available(tmp)):
+            raise ValueError("Erstsave kann nicht sicher aktualisiert werden.")
+        state.pending_first_publication = value
+        _write(path, state)
 
 
 def ensure_participant_persona_state(
@@ -311,6 +364,18 @@ def ensure_participant_persona_state(
     Persona-Historie), wird ein neuer State mit KLAR TECHNISCH MARKIERTEN
     Platzhaltern fuer `real_name`/`archetype`/`play_style`/`charwunsch`
     angelegt -- NIE erfundene Charakterzuege (Grenzen §5/A22)."""
+    state = prepare_participant_persona_state(
+        persona_state_store, states_dir, participant_id, chrononaut_id, save_block,
+    )
+    persona_state_store.save_state(participant_id, state, states_dir=states_dir)
+    return state
+
+
+def prepare_participant_persona_state(
+    persona_state_store, states_dir: str | Path, participant_id: str,
+    chrononaut_id: str, save_block: dict,
+) -> dict:
+    """Bildet den importierten Zustand ohne Publikation, auch für die Gastvorprüfung."""
     chars = save_block.get("characters")
     char0 = chars[0] if isinstance(chars, list) and chars and isinstance(chars[0], dict) else {}
     plays_char = {
@@ -343,7 +408,6 @@ def ensure_participant_persona_state(
             "plays_char": plays_char,
             "rounds_played": 0,
         }
-    persona_state_store.save_state(participant_id, state, states_dir=states_dir)
     return state
 
 

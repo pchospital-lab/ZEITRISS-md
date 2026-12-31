@@ -1524,6 +1524,10 @@ arena?: { wins, losses, tier }          // nur wenn Arena genutzt
 > (Auftrag + Veränderung + Hook).
 > Beim HQ-Save werden ältere Details in `summaries.*` verdichtet
 > (`summary_last_episode`, `summary_last_rift`, `summary_active_arcs`).
+> `npc_roster`-Überlauf (>6) bereits BEIM Export nach Vorrang kürzen und
+> entfallende Spuren kompakt in `logs.notes[]` erhalten, `active_npc_ids`
+> dabei konsistent lassen — Detailregel: Masterprompt §I "`npc_roster`/
+> `active_npc_ids` am Speicherzeitpunkt".
 > **Mischgruppen-Slotregel:** Menschen zählen immer zuerst gegen Teamgröße 5;
 > NPCs füllen nur freie Plätze. Beim Mehrfach-Load bleibt das NPC-Lagebild
 > Pflichtbestandteil des Kontinuitätsrückblicks.

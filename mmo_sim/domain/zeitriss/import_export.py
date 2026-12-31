@@ -87,6 +87,11 @@ def preview_import(raw_text: str) -> ImportPreview:
             f"Save erfuellt nicht die vollen v7-Schemas (kein Write): {hint}{more}."
         )
     cid = save_lib.block_char_id(obj)
+    # Dieselbe Bindung wie beim Laden prüfen, bevor das Archiv oder die
+    # Tischbesetzung geändert wird. Exportregeln gelten erst beim nächsten Save.
+    binding = save_validation_lib.validate_binding(obj, cid)
+    if binding:
+        raise MalformedImportError("Ungültige Figuren- oder NPC-Zuordnung im Spielstand.")
     level = None
     chars = obj.get("characters")
     if isinstance(chars, list) and chars and isinstance(chars[0], dict):
@@ -176,7 +181,7 @@ def preview_import_tolerant(raw_text: str) -> ImportPreview:
     # pfad) frei von einer staendigen `core`-Abhaengigkeit.
     from ...core.save_correction import has_residual_structural_cap_overflow
 
-    if not has_residual_structural_cap_overflow(obj, cid):
+    if not has_residual_structural_cap_overflow(obj, cid, for_import=True):
         raise original_error from None
 
     level = None

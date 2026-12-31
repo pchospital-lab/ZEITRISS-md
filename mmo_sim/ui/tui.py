@@ -45,6 +45,7 @@ from ..domain.zeitriss import saves as zeitriss_saves
 from ..domain.zeitriss.policy import (
     COMPLETION_MARKER,
     ZeitrissHarvestValidator,
+    ZeitrissImportValidator,
     ZeitrissTableSizePolicy,
     build_harvest_conflict_detector,
     build_save_command_completion_fallback,
@@ -740,6 +741,7 @@ def _write_participant_save_intake(
 def _apply_participant_save_intake(
     *, catalog_dir: Path, onboarding_dir: Path, run_dir: Path | None, participant_id: str,
     raw_save_text: str, harvest_validator: ZeitrissHarvestValidator,
+    states_dir: Path | None = None, persona_state_store=None,
 ) -> ParticipantSaveIntakeOutcome:
     """Duenner Komfort-Wrapper: `_decide_participant_save_intake` +
     (nur bei `"register_new"`) `_write_participant_save_intake` in einem
@@ -753,9 +755,25 @@ def _apply_participant_save_intake(
         participant_id=participant_id, raw_save_text=raw_save_text,
     )
     if outcome.action == "register_new":
+        # Die Vorschau hat den normalen Ladevertrag bereits geprüft. Zusätzliche
+        # Regeln eines eigenen Validators müssen vor dem ersten Schreibzugriff greifen.
+        if not outcome.tolerated and type(harvest_validator) is not ZeitrissHarvestValidator:
+            if not harvest_validator.validate_block(outcome.block, outcome.char_id):
+                raise import_export.MalformedImportError("Spielstand für diesen Import nicht zulässig.")
+        if states_dir is not None and persona_state_store is not None and run_dir is not None:
+            from ..core import store as core_store
+            # Der optionale Abgleich gehört zum Erstimport. Schon vor der
+            # Registrierung prüfen, solange der Import wiederholbar ist.
+            if core_store.load_current_save_or_raise(
+                run_dir, participant_id, persona_state_store, states_dir,
+            ) is not None:
+                raise NonInteractiveImportError("Teilnehmer hat bereits einen aktuellen Spielstand.")
+            core_store.preflight_current_save(
+                run_dir, participant_id, outcome.block, persona_state_store, states_dir,
+            )
         _write_participant_save_intake(
             outcome, catalog_dir=catalog_dir, onboarding_dir=onboarding_dir,
-            participant_id=participant_id, harvest_validator=harvest_validator,
+            participant_id=participant_id, harvest_validator=ZeitrissImportValidator(),
         )
     return outcome
 
@@ -810,10 +828,17 @@ def import_save_for_participant_noninteractive(
     vorherigen harten `preview_import`) scheitert jetzt nicht mehr blind
     an diesem EINEN Fall, sondern laeuft -- wie bei `_cmd_import` -- ueber
     den bestehenden `complete_with_save_best_effort`-Pfad durch."""
+    from ..core import store as core_store
     try:
         outcome = _apply_participant_save_intake(
             catalog_dir=catalog_dir, onboarding_dir=onboarding_dir, run_dir=run_dir,
             participant_id=participant_id, raw_save_text=raw_save_text, harvest_validator=harvest_validator,
+            states_dir=states_dir, persona_state_store=persona_state_store,
+        )
+    except (core_store.CurrentSaveConflictError, core_store.CurrentSaveUnavailableError):
+        from ..domain.zeitriss.community_creation import PersonaCreationOutcome
+        return PersonaCreationOutcome(
+            participant_id, "blocked", reason="Speicherziel unklar. Erstimport bleibt offen.",
         )
     except import_export.MalformedImportError as e:
         raise NonInteractiveImportError(f"Import strukturell ungueltig, kein Write: {e}") from e
@@ -1289,9 +1314,185 @@ class TuiSession:
         # gegen dieselbe FIFO zu konkurrieren.
         guest_session._is_registered_guest_terminal = True
 
-    def _writeback_registered_guest_saves(self, members_completed: list[str]) -> None:
-        """R4-Nachzug (Briefing A Punkt 2, Generalbefund F1 "persoenliche
-        Save-Rueckgabe fehlt"): SYMMETRISCHES Gegenstueck zu
+    def _confirmed_guest_save_identity(
+        self, persona_key: str, chrononaut_id: str, host_state: dict, raw_bytes: bytes | None,
+        *, context: tuple[str, str, tuple[str, ...], dict[str, str]] | None,
+    ) -> bool:
+        """ZR3330-Save-Haertung: `context`
+        ist `(table_id, section_id, members, chrononaut_ids)` des
+        TATSAECHLICHEN Abschlusses (vom Aufrufer durchgereicht, s.
+        `_writeback_registered_guest_saves`) -- ersetzt die fruehere
+        Fassung, die `section_id` aus der zu pruefenden Persona-Historie
+        selbst ableitete (`host_state['round_history'][str(rounds_played)]
+        ["mission"]`). Ein in sich konsistenter Altstand (z.B. ein
+        temporaer eingespieltes Runde-1-Paar) konnte die Pruefung dadurch
+        auf seine EIGENEN historischen Belege lenken (`old_pair`).
+        `host_state` dient dem Abgleich des bereits veroeffentlichten
+        Live-Verweises (`published_ref`) UND, zusaetzlich zur reinen
+        Tischidentitaet aus `context`, dem Abgleich der tatsaechlich
+        gespielten Figur (`plays_char.character_id`) sowie der zuletzt
+        verbuchten Runde (`round_history[str(rounds_played)].mission`)
+        gegen die unabhaengigen Sollwerte -- die Persona-Historie legt den
+        erwarteten Abschnitt NICHT selbst fest, der Tisch bleibt die
+        Autoritaet. Fehlt `context` (None), KEIN Vertrauen, KEIN
+        ungebundener Schreibweg.
+
+        Ergaenzung 2 ("gemeinsames Final lesen, Form, Abschnitt, Tisch und
+        Mitgliedschaft pruefen"): das Final MUSS zu `context`s `table_id`/
+        `section_id` gehoeren UND `persona_key` MUSS in dessen `members`
+        stehen -- ein leeres/fremdes Final bestaetigt niemanden (`final_empty`/`final_foreign`), ein im Final fehlender Gast wird
+        NIE bestaetigt (`final_member`).
+
+        Ergaenzung 3 ("den Plan an denselben Abschnitt und Tisch binden ...
+        fuer jeden Gast dessen Eintrag als gueltiges Objekt verlangen"):
+        der gepinnte Plan MUSS ebenfalls zu `context`s `table_id`/
+        `section_id` gehoeren (`plan_foreign`) UND `persona_key`s
+        Eintrag MUSS ein Objekt sein (`plan_missing`/`plan_type`) --
+        ein fehlender/falsch typisierter Eintrag schaltet hier KEINE
+        optionale Pruefung ab (anders als ein einfaches `plan_entry=None`
+        an `_completion_guard_is_consistent`), sondern lehnt GENAU diesen
+        EINEN Gast kontrolliert ab, OHNE einen Folgegast abzubrechen.
+
+        Die eigentliche Identitaets-/Hash-/Pfad-/Planbindung uebernimmt
+        GENAU die bereits bestehende Pruefung `core/store.py:
+        _completion_guard_is_consistent` (NICHT dupliziert) -- `raw_bytes`
+        wird ihr als `known_version_bytes` mitgegeben, damit sie die
+        Versionsdatei NICHT ein zweites Mal von der Platte liest (GENAU EIN
+        Puffer fuer Hash/Dekodierung/Validierung/Uebernahme bleibt erhalten,
+        `between_reads`)."""
+        from ..core import store as core_store
+        if self.run_dir is None or self.states_dir is None or raw_bytes is None or context is None:
+            return False
+        try:
+            table_id, section_id, members, chrononaut_ids = context
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(table_id, str) or not table_id or not isinstance(section_id, str) or not section_id:
+            return False
+        if persona_key not in members or chrononaut_ids.get(persona_key) != chrononaut_id:
+            return False
+        if not isinstance(host_state, dict):
+            return False
+        # Die Persona darf den erwarteten Abschnitt nicht selbst festlegen --
+        # die aktuell GESPIELTE Figur und die ZULETZT verbuchte Runde muessen
+        # den unabhaengigen Sollwerten entsprechen (Tisch=`chrononaut_id`,
+        # Abschnitt=`section_id`), statt dass eine abweichende, aber in sich
+        # konsistente Historie (eine andere Figur, ein anderer Abschnitt)
+        # unbemerkt bestaetigt wird.
+        plays_char = host_state.get("plays_char")
+        if not isinstance(plays_char, dict) or plays_char.get("character_id") != chrononaut_id:
+            return False
+        rounds_played = host_state.get("rounds_played")
+        if not isinstance(rounds_played, int) or isinstance(rounds_played, bool) or rounds_played < 1:
+            return False
+        round_history = host_state.get("round_history")
+        if not isinstance(round_history, dict):
+            return False
+        latest_round = round_history.get(str(rounds_played))
+        if not isinstance(latest_round, dict) or latest_round.get("mission") != section_id:
+            return False
+        published_ref = host_state.get(core_store._CURRENT_SAVE_REF_FIELD)
+        if not isinstance(published_ref, dict):
+            return False
+        run_dir = Path(self.run_dir)
+        try:
+            final_data = json.loads(core_store._completion_final_path_for_read(run_dir, section_id).read_bytes())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(final_data, dict):
+            return False
+        final_members = final_data.get("members")
+        if (
+            final_data.get("table_id") != table_id or final_data.get("section_id") != section_id
+            or not isinstance(final_members, list) or persona_key not in final_members
+        ):
+            return False
+        guard_path = core_store._completion_guard_path_for_read(run_dir, chrononaut_id, section_id)
+        if not guard_path.exists():
+            return False
+        try:
+            plan_data = json.loads(core_store._completion_plan_path_for_read(run_dir, section_id).read_bytes())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(plan_data, dict):
+            return False
+        if plan_data.get("table_id") != table_id or plan_data.get("section_id") not in (None, section_id):
+            return False
+        plan_members = plan_data.get("members")
+        plan_entry = plan_members.get(persona_key) if isinstance(plan_members, dict) else None
+        if not isinstance(plan_entry, dict):
+            return False
+        return core_store._completion_guard_is_consistent(
+            run_dir, guard_path, table_id=table_id, section_id=section_id,
+            persona_key=persona_key, chrononaut_id=chrononaut_id,
+            published_ref=published_ref, plan_entry=plan_entry,
+            known_version_bytes=raw_bytes,
+        )
+
+    @staticmethod
+    def _private_guest_write_conflict(guest_session, guest_id: str, char_id: str, block: dict) -> str | None:
+        """Prüft die privaten Vorgaben und Schreibziele dieses Gasts ohne Nebenwirkungen."""
+        from ..core import store as core_store
+        from ..core.persona_state import PersonaStateStore, persona_state_write_targets
+        cat_dir = Path(guest_session.catalog_dir)
+        onboard_dir = Path(guest_session.onboarding_dir)
+        index = catalog._path(cat_dir, guest_id)
+        files = [onboarding._path(onboard_dir, guest_id), index, catalog._figure_save_path(cat_dir, guest_id, char_id)]
+        configured = (
+            guest_session.run_dir is not None and guest_session.states_dir is not None
+            and guest_session.schema_path is not None
+        )
+        try:
+            json.dumps(block, ensure_ascii=False).encode("utf-8")
+            pairs = [(p, p.with_suffix(p.suffix + ".tmp")) for p in files]
+            if configured:
+                rd, sd = Path(guest_session.run_dir), Path(guest_session.states_dir)
+                pairs.append(persona_state_write_targets(sd, guest_id))
+            for target, tmp in pairs:
+                if not (
+                    core_store.write_target_available(target, replace=True)
+                    and core_store.write_target_available(tmp)
+                ):
+                    return "Privates Schreibziel nicht verfügbar."
+            data = catalog._load(index)
+            entries = data.get("entries") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                return "Ungültiger privater Figurenkatalog."
+            for row in entries:
+                entry = catalog.CatalogEntry(**row)
+                if not isinstance(entry.chrononaut_id, str) or not entry.chrononaut_id:
+                    return "Ungültige private Figurenkennung."
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+            prior = onboarding.peek(onboard_dir, guest_id)
+            if prior is not None:
+                json.dumps(prior.__dict__, ensure_ascii=False).encode("utf-8")
+            if configured:
+                state_store = PersonaStateStore(guest_session.schema_path)
+                state = onboarding.prepare_participant_persona_state(state_store, sd, guest_id, char_id, block)
+                state_store.validate_state(state)
+                json.dumps(state, ensure_ascii=False).encode("utf-8")
+                core_store.check_current_save_targets(rd, guest_id, block, state, state_store)
+        except (*core_store._PREPARATION_ERRORS, core_store.CurrentSaveUnavailableError) as exc:
+            return f"Privater Bestand nicht verwendbar ({type(exc).__name__})."
+        return None
+
+    def _writeback_registered_guest_saves(
+        self, members_completed: list[str], *,
+        context: tuple[str, str, tuple[str, ...], dict[str, str]] | None = None,
+    ) -> frozenset[str]:
+        """ZR3330-Save-Haertung: `context`
+        ist `(table_id, section_id, members, chrononaut_ids)` des TATSAECHLICH
+        gerade abgeschlossenen Tisches/Abschnitts -- der einzige echte
+        Aufrufer (s. `_run_table_round`) uebergibt ihn direkt aus seinem
+        eigenen Scope (derselbe Tisch/Abschnitt, den `run_play_session`
+        gerade gespielt hat), KEINE Ableitung aus der zu pruefenden
+        Persona-Historie mehr (`old_pair`: ein in sich konsistenter
+        Altstand konnte die Pruefung bisher auf seine EIGENEN historischen
+        Belege lenken). Fehlt `context` (None), findet KEIN Rueckschreiben
+        statt -- kein ungebundener Schreibweg fuer historische/synthetische
+        Aufrufer ohne diesen Kontext.
+
+        ZR3330-Save-Haertung ("persoenliche Save-Rueckgabe fehlt"): SYMMETRISCHES Gegenstueck zu
         `register_guest_terminal` -- liest NACH echtem Abschluss
         (`_run_table_round`, `outcome.completion.success`) den JUST
         hostseitig veroeffentlichten Current-Save eines ueber
@@ -1318,31 +1519,192 @@ class TuiSession:
         publish_current_save`) unter der EIGENEN Gastwurzel nachgezogen --
         kein GM-/Persona-Provideraufruf, reine Dateischreibvorgaenge."""
         if self.run_dir is None or self.states_dir is None or self.schema_path is None:
-            return
+            self._last_private_writeback_rejected = frozenset()
+            return frozenset()
         from ..core.persona_state import PersonaStateStore
         from ..core import store as core_store
         host_ps_store = PersonaStateStore(schema_path=self.schema_path)
+        # ZR3330-Save-Haertung: die
+        # `persona_key`s, deren PRIVATE Ruecknahme hier NICHT uebernommen
+        # wurde (s. `except ValueError` unten) -- der Aufrufer braucht diese
+        # Menge, um `_print_section_completion_card`s `saved_now`-Signal auf
+        # GENAU diese Personen zu korrigieren (sonst zeigt die Karte eine
+        # falsche "gespeichert"-Zusage fuer einen privaten Stand, der in
+        # Wahrheit unveraendert/geschuetzt blieb).
+        private_writeback_rejected: set[str] = set()
+        # ZR3330-Save-Haertung: erwartete
+        # Mitglieder und gebundene Figuren muessen verwendet werden -- die erwartete
+        # Figurenbindung je Gast kommt jetzt aus `context` (dem tatsaechlich
+        # abgeschlossenen Tisch), NICHT mehr aus der eigenen, moeglicherweise
+        # veralteten/ausgetauschten Persona-Historie dieses Gasts.
+        context_members = context[2] if context is not None else ()
+        context_chrononaut_ids = context[3] if context is not None else {}
         for guest_id, guest_session in self._table_guest_terminals.items():
             if guest_id not in members_completed:
                 continue
+            if context is None:
+                # Kein typisierter Abschlusskontext -- kein ungebundener
+                # Schreibweg.
+                private_writeback_rejected.add(guest_id)
+                continue
+            # ZR3330-Save-Haertung: genau einen Rohpuffer fuer Hash, Dekodierung, Validierung und
+            # Uebernahme verwenden. `raw_write_sink` nimmt GENAU die
+            # Rohbytes auf, die `load_current_save_or_raise` fuer DIESE
+            # Dekodierung bereits einmal gelesen hat -- dieselben Bytes
+            # dienen unten sowohl der Guard-Hashpruefung als auch (ueber
+            # `completed_block`, aus DENSELBEN Bytes dekodiert) der
+            # tatsaechlichen Uebernahme. Keine zweite, separate Lesung der
+            # Versionsdatei mehr (`between_reads`: die Bytes konnten
+            # zwischen zwei getrennten Lesungen wechseln).
+            raw_write_sink: dict = {}
             try:
                 completed_block = core_store.load_current_save_or_raise(
                     self.run_dir, guest_id, host_ps_store, states_dir=self.states_dir,
+                    raw_bytes_sink=raw_write_sink,
                 )
             except core_store.CurrentSaveUnavailableError:
-                # Gerade nicht lesbar -- kein Rueckschreiben eines
+                # ZR3330-Save-Haertung (read_error): ein Lesefehler GENAU HIER verhindert
+                # jedes Rueckschreiben in den privaten Bestand dieses Gasts
+                # (unveraendert, s.u.) -- betraf bisher aber NICHT die
+                # Kartenanzeige: ohne diesen Eintrag in `private_writeback_
+                # rejected` zeigte `_print_section_completion_card` trotz
+                # NIE geschriebenem privatem Stand faelschlich den
+                # "Gueltiger neuer Spielstand gespeichert"-Erfolgstext -- der
+                # gefangene Fehler zaehlte bisher NUR als Ablehnung, wenn er
+                # aus `onboarding.complete_with_save` kam (s. `except
+                # ValueError` unten). Derselbe Schutz gilt jetzt fuer BEIDE
+                # Ablehnungsursachen gleich. Kein Rueckschreiben eines
                 # moeglicherweise veralteten/falschen Stands (dieselbe
                 # Vorsicht wie `_resolve_active_save`s `unresolved`-Pfad).
+                private_writeback_rejected.add(guest_id)
                 continue
             if completed_block is None:
+                # ZR3330-Save-Haertung (`guest.missing`): dieser Zweig wird NICHT nur bei
+                # einem echten Erstzustand (kein Vorgaengersave) erreicht,
+                # sondern auch, wenn die referenzierte Versionsdatei
+                # tatsaechlich existierte, aber inhaltlich kein Save-Objekt
+                # trug (z.B. literales JSON `null`) -- `load_current_save_
+                # or_raise` wirft dafuer KEINE `CurrentSaveUnavailableError`
+                # (gueltiges JSON, kein Lese-/Parsefehler). Fuer einen
+                # Gast, der laut `members_completed` bereits erfolgreich
+                # geharvestet wurde, ist `None` deshalb GENAUSO eine
+                # fehlgeschlagene private Uebernahme wie jeder andere hier
+                # abgefangene Ablehnungsgrund -- vorher fehlte GENAU dieser
+                # Eintrag in `private_writeback_rejected`, wodurch die
+                # Karte trotz NIE geschriebenem privatem Stand faelschlich
+                # den Erfolgstext zeigte.
+                private_writeback_rejected.add(guest_id)
+                continue
+            if not isinstance(completed_block, dict):
+                # ZR3330-Save-Haertung (`guest.wrong_type`): eine gueltig geparste, aber
+                # NICHT-dict-foermige Current-Save-Version (z.B. `[]`) ist
+                # hier KEIN Save-Objekt -- kontrollierte Ablehnung VOR jedem
+                # Zugriff auf `characters[...]`, statt eines ungefangenen
+                # `AttributeError`, das bisher die Verarbeitung JEDES
+                # weiteren registrierten Gasts mit abbrach.
+                private_writeback_rejected.add(guest_id)
+                continue
+            # ZR3330-Save-Haertung: die
+            # Soll-Identitaet kommt aus dem bestaetigten Tisch-/Abschluss-
+            # kontext (`host_ps_store`s bereits VOR dieser Runde gebundenes
+            # `plays_char.character_id`, s. `onboarding.ensure_participant_
+            # persona_state`) -- NICHT aus dem gelesenen Block selbst (die
+            # Figur im Block kann ihre eigene Zugehoerigkeit nicht
+            # bestaetigen). Zusaetzlich muessen GENAU diese gelesenen Bytes
+            # durch GENAU den zugehoerigen, auf die LIVE-Sequenz dieser
+            # Person gebundenen Abschluss-Guard bestaetigt sein (
+            # `_confirmed_guest_save_identity`, s. dort) -- das faengt eine
+            # schemafaehige Drift bei gleicher Figuren-ID (`same_id_
+            # drift`) UND einen zufaellig hash-passenden, aber laengst
+            # ueberholten Guard einer frueheren Sektion (`history_
+            # stale`) ab, die eine reine ID-/Irgendein-Hash-Pruefung nicht
+            # sieht.
+            try:
+                host_state = host_ps_store.load_state(guest_id, states_dir=self.states_dir)
+            except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+                # ZR3330-Save-Haertung (`state_bad_second`): dieser ZWEITE Persona-State-
+                # Read (der erste geschah bereits INNERHALB von `load_
+                # current_save_or_raise` oben, um die Live-Referenz
+                # aufzuloesen) las bisher NUR `FileNotFoundError` ab --
+                # zwischenzeitlich defektes JSON (z.B. durch einen externen
+                # Schreibfehler GENAU zwischen beiden Lesungen) brach als
+                # ungefangener Fehler die gesamte Methode ab und nahm damit
+                # JEDEM WEITEREN registrierten Gast (auch einem voellig
+                # gesunden) seine private Uebernahme. Ein unlesbarer
+                # zweiter State ist fuer DIESEN EINEN Gast GENAUSO eine
+                # fehlende Bindung wie ein fehlender State (unten:
+                # `expected_char_id is None` -> kontrollierte Ablehnung,
+                # kein Rueckschreiben) -- jeder ANDERE Gast wird unabhaengig
+                # davon unten unveraendert weiterverarbeitet.
+                host_state = None
+            # ZR3330-Save-Haertung: die
+            # Soll-Figur kommt aus `context_chrononaut_ids` (dem tatsaechlich
+            # abgeschlossenen Tisch) -- VORHER wurde sie aus `host_state`s
+            # eigenem `plays_char.character_id` abgeleitet, derselben Datei,
+            # die ein Altstand-Tausch (`old_pair`) ersetzen konnte.
+            expected_char_id = context_chrononaut_ids.get(guest_id)
+            if (
+                not isinstance(expected_char_id, str) or not expected_char_id
+                or guest_id not in context_members
+                or not self._confirmed_guest_save_identity(
+                    guest_id, expected_char_id, host_state, raw_write_sink.get("raw_bytes"),
+                    context=context,
+                )
+            ):
+                # `wrong_owner`/`same_id_drift`: die gelesenen Bytes
+                # entsprechen keinem bestaetigten Abschluss-Guard fuer GENAU
+                # diese Person+Figur -- kein Vertrauen auf unbestaetigte/
+                # moeglicherweise veraenderte Bytes, kein Rueckschreiben.
+                private_writeback_rejected.add(guest_id)
                 continue
             char_id = zeitriss_saves.block_char_id(completed_block)
-            if char_id is None:
+            if char_id is None or char_id != expected_char_id:
+                # ZR3330-Save-Haertung (`guest.no_id`): derselbe Fall wie direkt oberhalb,
+                # nur fuer einen strukturell geladenen, aber ID-losen Block
+                # (z.B. eine Versionsdatei ohne `characters[0].id`) -- auch
+                # dieser Fall ist fuer einen laut `members_completed`
+                # bereits erfolgreich geharvesteten Gast eine fehlgeschlagene
+                # private Uebernahme, kein stiller Normalfall. Ein Block mit
+                # ABWEICHENDER eigener ID (`char_id != expected_char_id`)
+                # ist zusaetzlich ein Widerspruch zur
+                # bestaetigten Identitaet, selbst wenn die Guard-Bindung
+                # oben aus irgendeinem Grund bestand.
+                private_writeback_rejected.add(guest_id)
+                continue
+            # Vor dem ersten privaten Write fuer GENAU diesen Gast: die
+            # nachweislich benoetigten Ziele (Onboarding/Katalog/Figursave,
+            # optional der eigene Persona-/Current-Speicher) auf bereits
+            # vorhandene Konflikte pruefen -- erkannt, bevor irgendetwas
+            # fuer diesen Gast geschrieben wird, kein pauschaler Catch nach
+            # einer bereits begonnenen Teilveroeffentlichung.
+            conflict = self._private_guest_write_conflict(guest_session, guest_id, char_id, completed_block)
+            if conflict is not None or not ZeitrissHarvestValidator().validate_block(completed_block, char_id):
+                private_writeback_rejected.add(guest_id)
                 continue
             onboarding.start_or_resume(guest_session.onboarding_dir, guest_id)
-            onboarding.complete_with_save(
-                guest_session.onboarding_dir, guest_id, completed_block, ZeitrissHarvestValidator(), char_id,
-            )
+            try:
+                onboarding.complete_with_save(
+                    guest_session.onboarding_dir, guest_id, completed_block, ZeitrissHarvestValidator(), char_id,
+                )
+            except ValueError:
+                # ZR3330-Save-Haertung: der private Stand bleibt bei nicht
+                # annehmbarer Rueckgabe geschuetzt -- der hostseitig
+                # veroeffentlichte Stand kann eine EHRLICHE best-effort-
+                # Rettung mit verbleibenden Strukturfehlern sein (`store.
+                # complete_section(best_effort=True)`) -- GENAU dafuer wirft
+                # `onboarding.complete_with_save` kontrolliert `ValueError`
+                # (derselbe Validator wie ueberall, NICHT gelockert). Diese
+                # eine, ERWARTETE Ablehnung darf NICHT ungefangen bis zum
+                # Aufrufer durchreichen (das wuerde die Karte/die Abarbeitung
+                # ANDERER registrierter Gaeste abbrechen) -- der PRIVATE
+                # Bestand dieses EINEN Gasts bleibt dabei unveraendert/
+                # geschuetzt (kein Teilschreibvorgang: weder `onboarding.
+                # complete_with_save` selbst noch die folgenden Katalog-/
+                # Persona-State-Writes laufen fuer `guest_id`), jeder ANDERE
+                # registrierte Gast wird unabhaengig davon unten unveraendert
+                # weiterverarbeitet.
+                private_writeback_rejected.add(guest_id)
+                continue
             catalog.store_figure_save(guest_session.catalog_dir, guest_id, char_id, completed_block)
             catalog.register(guest_session.catalog_dir, catalog.CatalogEntry(
                 participant_id=guest_id, chrononaut_id=char_id, persona_key=guest_id,
@@ -1359,6 +1721,16 @@ class TuiSession:
                 core_store.publish_current_save(
                     guest_session.run_dir, guest_id, completed_block, guest_ps_store, guest_session.states_dir,
                 )
+        # Instanzgebundenes Gedaechtnis (NICHT nur der Rueckgabewert):
+        # `_print_section_completion_card` wird teils DIREKT (ohne den
+        # vollen `_run_table_round`-Orchestrierungsweg) auf DEMSELBEN
+        # Host-Objekt aufgerufen -- s. dortiger Check. Wird bei JEDEM
+        # Aufruf GANZ neu gesetzt (kein Akkumulieren ueber mehrere Runden
+        # hinweg -- eine spaetere, tatsaechlich erfolgreiche Ruecknahme
+        # fuer denselben Gast darf eine fruehere Ablehnung nicht dauerhaft
+        # nachwirken lassen).
+        self._last_private_writeback_rejected = frozenset(private_writeback_rejected)
+        return self._last_private_writeback_rejected
 
     def _readline(self, prompt: str) -> str:
         try:
@@ -4582,6 +4954,9 @@ class TuiSession:
                 # fort -- KEIN zweiter SL-Request, KEINE zweite neue Figur.
                 self._finish_new_character_creation(state.final_save, fresh_generation, force_new)
                 return
+            if state.pending_first_publication is not None:
+                self._resume_first_publication(state)
+                return
             self._print(f"Erschaffung bereits abgeschlossen (Save vorhanden fuer {self.participant_id}).")
             return
         if self.run_dir is None or self.gm_transport_factory is None:
@@ -4705,8 +5080,56 @@ class TuiSession:
             self._finish_new_character_creation(outcome.save_block, fresh_generation, force_new)
             return
 
+    def _resume_first_publication(self, state: onboarding.OnboardingState) -> None:
+        """Nur den eigenen verhinderten Erstabschluss ohne weiteren Dialog nachholen."""
+        from ..core import store as core_store
+        from ..core.persona_state import PersonaStateStore
+
+        pk = self.participant_id
+        block = state.final_save
+        try:
+            if (
+                self.run_dir is None or self.states_dir is None or self.schema_path is None
+                or state.participant_id != pk or not isinstance(block, dict)
+                or not isinstance(state.pending_first_publication, str)
+                or state.pending_first_publication != onboarding.first_publication_key(
+                    pk, self.run_dir, block, state.final_save_best_effort,
+                    unbound=state.pending_first_publication.startswith("first:"),
+                )
+            ):
+                raise ValueError("Zuordnung nicht belegt.")
+            char_id = zeitriss_saves.block_char_id(block)
+            ps_store = PersonaStateStore(schema_path=self.schema_path)
+            if (
+                not char_id or catalog.list_for_participant(self.catalog_dir, pk)
+                or catalog.active_chrononaut_id(self.catalog_dir, pk) is not None
+                or catalog.find_registration(self.catalog_dir, char_id, strict=True) is not None
+                or catalog._figure_save_path(Path(self.catalog_dir), pk, char_id).exists()
+                or core_store.load_current_save_or_raise(self.run_dir, pk, ps_store, self.states_dir) is not None
+                or core_store.chrononaut_active_binding(self.run_dir, char_id)
+                or core_store.chrononaut_open_completion_order(self.run_dir, char_id, strict=True)
+            ):
+                raise ValueError("Erstzustand unklar.")
+            targets = (
+                onboarding._path(self.onboarding_dir, pk),
+                catalog._path(Path(self.catalog_dir), pk),
+                catalog._figure_save_path(Path(self.catalog_dir), pk, char_id),
+            )
+            for target in targets:
+                if not (
+                    core_store.write_target_available(target, replace=True)
+                    and core_store.write_target_available(target.with_suffix(target.suffix + ".tmp"))
+                ):
+                    raise ValueError("Offener Vorgang kann nicht abgeschlossen werden.")
+            core_store.preflight_current_save(self.run_dir, pk, block, ps_store, self.states_dir)
+        except (*core_store._PREPARATION_ERRORS, core_store.CurrentSaveUnavailableError):
+            self._print("Erste Figur noch nicht freigegeben. Zuordnung und Speicherziel prüfen.")
+            return
+        self._finish_new_character_creation(block, None, False, resuming_first=True)
+
     def _finish_new_character_creation(
         self, save_block: dict, fresh_generation: int | None, force_new: bool,
+        *, resuming_first: bool = False,
     ) -> None:
         """Gemeinsamer Abschluss-/Publikationspfad fuer eine neue
         Erschaffung -- erreicht sowohl von einem GERADE fertig gewordenen
@@ -4806,6 +5229,41 @@ class TuiSession:
                     "fehlendes Archiv beweisen keine Zugehoerigkeit) -- kontrollierter Konflikt, kein "
                     "automatischer Erfolg. Vorgang bleibt offen, kein zweiter Modellaufruf."
                 )
+                return
+        # Inaktive Registrierungen publizieren keinen Current. Nur die
+        # echte Aktivierung vor Auftragsbindung und Register pruefen.
+        locked = False
+        if (
+            not unresolved and self.run_dir is not None
+            and active_before is not None and active_before != candidate_char_id
+        ):
+            from ..core import store as core_store
+            locked = (
+                core_store.chrononaut_active_binding(self.run_dir, active_before)
+                or core_store.chrononaut_open_completion_order(self.run_dir, active_before)
+            )
+        ps_store = None
+        if (
+            not unresolved and not locked and self.run_dir is not None
+            and self.states_dir is not None and self.schema_path is not None
+        ):
+            from ..core.persona_state import PersonaStateStore
+            from ..core import store as core_store
+            ps_store = PersonaStateStore(schema_path=self.schema_path)
+            try:
+                core_store.preflight_current_save(
+                    self.run_dir, self.participant_id, save_block, ps_store, self.states_dir,
+                )
+            except core_store.CurrentSaveConflictError:
+                if fresh_generation is None and not force_new and active_before is None and active_current is None:
+                    try:
+                        onboarding.set_first_publication_pending(
+                            self.onboarding_dir, self.participant_id, self.run_dir, save_block, pending=True,
+                        )
+                    except (OSError, ValueError, TypeError, core_store.CurrentSaveUnavailableError):
+                        self._print("Erstsave erhalten. Wiederaufnahme nicht gesichert. Speicherziel prüfen.")
+                        return
+                self._print("Erschaffung angehalten: Speicherziel nicht verfuegbar. Vorgang bleibt offen.")
                 return
         if fresh_generation is not None:
             # Auftragsbindung JETZT dauerhaft festhalten -- VOR dem ersten
@@ -4962,13 +5420,6 @@ class TuiSession:
                 "registriert (Savebytes gesichert), kein Aktivwechsel ohne geklaerte Autoritaet."
             )
             return
-        locked = False
-        if self.run_dir is not None and active_before is not None and active_before != candidate_char_id:
-            from ..core import store as core_store
-            locked = (
-                core_store.chrononaut_active_binding(self.run_dir, active_before)
-                or core_store.chrononaut_open_completion_order(self.run_dir, active_before)
-            )
         if locked:
             self._print(
                 f"Erschaffung abgeschlossen: char_id={candidate_char_id}. Aktive Figur '{active_before}' hat einen "
@@ -4980,10 +5431,7 @@ class TuiSession:
         # wird VOR dem Ueberschreiben von Current mit ihrem zuletzt
         # real veroeffentlichten Stand im Katalog gesichert.
         self._sync_outgoing_active_figure(candidate_char_id, active_before, active_current)
-        if self.run_dir is not None and self.states_dir is not None and self.schema_path is not None:
-            from ..core.persona_state import PersonaStateStore
-            from ..core import store as core_store
-            ps_store = PersonaStateStore(schema_path=self.schema_path)
+        if ps_store is not None:
             onboarding.ensure_participant_persona_state(
                 ps_store, self.states_dir, self.participant_id, candidate_char_id, save_block,
             )
@@ -5001,6 +5449,10 @@ class TuiSession:
                 "offenen Abschnitt -- neue Figur bleibt INAKTIV registriert (Savebytes gesichert)."
             )
             return
+        if resuming_first:
+            onboarding.set_first_publication_pending(
+                self.onboarding_dir, self.participant_id, self.run_dir, save_block, pending=False,
+            )
         self._print(f"Erschaffung abgeschlossen: char_id={candidate_char_id}. Figur ist jetzt tischbereit.")
         # Gate B (02_PERSONA_NEUER_CHRONONAUT.md Zielfall, Terminal-
         # Bestand/Neustart-Auftrag 2026-10-02): genau an DIESER Stelle --
@@ -5577,6 +6029,25 @@ class TuiSession:
             return choice, f"Name {choice!r} ist nicht eindeutig -- bitte Nummer oder ID angeben ({dupes})."
         return choice, None
 
+    def _can_publish_figure(self, char_id: str, block: dict) -> bool:
+        """Aktivierung vor der ersten Änderung an beiden Figuren prüfen."""
+        if self.run_dir is None or self.states_dir is None or self.schema_path is None:
+            return True
+        from ..core import store as core_store
+        from ..core.persona_state import PersonaStateStore
+        try:
+            ps_store = PersonaStateStore(schema_path=self.schema_path)
+            state = onboarding.prepare_participant_persona_state(
+                ps_store, self.states_dir, self.participant_id, char_id, block,
+            )
+            core_store.preflight_current_save(
+                self.run_dir, self.participant_id, block, ps_store, self.states_dir, state=state,
+            )
+        except core_store._PREPARATION_ERRORS:
+            self._print("Speicherziel nicht verfügbar. Die bisherige Figur bleibt unverändert.")
+            return False
+        return True
+
     def _switch_active_figure(self, chosen_id: str, entries: list) -> None:
         """W4 (F4, "echte Auswahl-Eingabe in n"): aktiviert eine bereits
         registrierte, bisher inaktive Figur -- laedt ihre eigenen,
@@ -5623,14 +6094,16 @@ class TuiSession:
                 "offenen Abschnitt/Abschlussauftrag — zuerst abschliessen oder Sitzung fortsetzen (11 §6)."
             )
             return
-        # I4 Luecke 1 (s. `_sync_outgoing_active_figure`): die bisherige
-        # aktive Figur wird VOR dem Ueberschreiben von Current mit ihrem
-        # zuletzt real veroeffentlichten Stand im Katalog gesichert.
-        self._sync_outgoing_active_figure(chosen_id, active_id, active_current)
         save_block = catalog.load_figure_save(self.catalog_dir, self.participant_id, chosen_id)
         if save_block is None:
             self._print(f"Fuer '{chosen_id}' liegen keine gespeicherten Savebytes vor — Wechsel nicht moeglich.")
             return
+        if not self._can_publish_figure(chosen_id, save_block):
+            return
+        # I4 Luecke 1 (s. `_sync_outgoing_active_figure`): die bisherige
+        # aktive Figur wird VOR dem Ueberschreiben von Current mit ihrem
+        # zuletzt real veroeffentlichten Stand im Katalog gesichert.
+        self._sync_outgoing_active_figure(chosen_id, active_id, active_current)
         if self.run_dir is not None and self.states_dir is not None and self.schema_path is not None:
             from ..core.persona_state import PersonaStateStore
             from ..core import store as core_store
@@ -5937,6 +6410,13 @@ class TuiSession:
             if confirm_decision != "accept":
                 self._print("Import abgebrochen -- kein Write, Entwurf verworfen.")
                 return
+        # Bei 'k' bezieht sich die Vorschau auf eine andere Fassung.
+        # Die bisherige Figur bleibt bei einem Konflikt unverändert erhalten.
+        if decision.action == "keep_existing" and not ZeitrissImportValidator().validate_block(
+            decision.block, preview.char_id,
+        ):
+            self._print("Bisherige Fassung bleibt unverändert. Kein Import.")
+            return
         # register_new | adopt_incoming | keep_existing -> Save wirklich
         # uebernehmen (kein Dummy-v7).
         # W4-Fix (F4, PLAN-CRITIC.md Auflage 4, Test 07 review_p2w_
@@ -5956,7 +6436,6 @@ class TuiSession:
         # AKTIVE Figur wird/bleibt (Onboarding bildet damit wieder korrekt
         # NUR den aktuellen Erschaffungs-/Importkontext der aktiven Figur
         # ab, "Onboarding ≠ Mehrfigurenarchiv", WEGKARTE W4).
-        catalog.store_figure_save(self.catalog_dir, self.participant_id, preview.char_id, decision.block)
         # A2/R11-Restintegrationsfix (WEGKARTE §4 A2, Plan-Critic-Auflage,
         # REVIEW-P2R.md R-F, END-CRITIC-ABSCHLUSSWEGE.md BLOCKER-1): Betrifft
         # die Uebernahme eine ANDERE Char-ID als die aktuell aktive Figur,
@@ -5989,9 +6468,8 @@ class TuiSession:
         # (Bindungsumgehung ueber Import).
         active_elsewhere, active_current, unresolved = self._resolve_real_active_chrononaut_id()
         if unresolved:
-            # Zielsave bleibt inaktiv registriert (Bytes bereits oben ueber
-            # `catalog.store_figure_save` gesichert) statt nach dem gerade
-            # lesbaren, aber ggf. falschen Katalogzeiger freizugeben.
+            # Bei ungeklärter aktiver Figur nur die inaktive Fassung sichern.
+            catalog.store_figure_save(self.catalog_dir, self.participant_id, preview.char_id, decision.block)
             catalog.register(self.catalog_dir, catalog.CatalogEntry(
                 participant_id=self.participant_id, chrononaut_id=preview.char_id,
                 persona_key=self.participant_id,
@@ -6011,6 +6489,7 @@ class TuiSession:
             )
         if active_elsewhere is not None and active_elsewhere != preview.char_id:
             if locked_elsewhere:
+                catalog.store_figure_save(self.catalog_dir, self.participant_id, preview.char_id, decision.block)
                 catalog.register(self.catalog_dir, catalog.CatalogEntry(
                     participant_id=self.participant_id, chrononaut_id=preview.char_id,
                     persona_key=self.participant_id,
@@ -6054,6 +6533,7 @@ class TuiSession:
                 return
             answer = answer.strip().lower()
             if answer != "w":
+                catalog.store_figure_save(self.catalog_dir, self.participant_id, preview.char_id, decision.block)
                 catalog.register(self.catalog_dir, catalog.CatalogEntry(
                     participant_id=self.participant_id, chrononaut_id=preview.char_id,
                     persona_key=self.participant_id,
@@ -6063,6 +6543,9 @@ class TuiSession:
                     f"{active_elsewhere!r} bleibt gewaehlt (kein Aktivwechsel ohne ausdrueckliches 'w')."
                 )
                 return
+        if not self._can_publish_figure(preview.char_id, decision.block):
+            return
+        catalog.store_figure_save(self.catalog_dir, self.participant_id, preview.char_id, decision.block)
         # W4-Fix: ab hier steht fest, dass diese Uebernahme die AKTIVE
         # Figur wird/bleibt (beide INAKTIV-Zweige oben haben bereits per
         # `return` verlassen) -- der EINE Onboarding-Slot (`onboarding.
@@ -6085,14 +6568,14 @@ class TuiSession:
         # `preview_import_tolerant` toleriert hat) -- Reuse des bereits
         # bestehenden Best-Effort-Konzepts (`onboarding.complete_with_save_
         # best_effort`, N2R5-BESTEFFORT) statt eines neuen Store-Schreibpfads.
-        if preview.tolerated:
+        if preview.tolerated and decision.action != "keep_existing":
             onboarding.complete_with_save_best_effort(
                 self.onboarding_dir, self.participant_id, decision.block,
             )
         else:
             onboarding.complete_with_save(
                 self.onboarding_dir, self.participant_id, decision.block,
-                ZeitrissHarvestValidator(), preview.char_id,
+                ZeitrissImportValidator(), preview.char_id,
             )
         # D1/K2/K4 (PLAN-CRITIC-ABSCHLUSS.md A2/A7): Uebernahme erzeugt/
         # aktualisiert den gemeinsamen Persona-State UND publiziert die
@@ -7878,6 +8361,21 @@ class TuiSession:
             if resulting_hold is not None:
                 self._print(f"Anfrage von '{guest_id}' nicht angenommen: {resulting_hold}")
                 return
+        # Nur bei neuer Publikation, noch vor der Roster-Aenderung.
+        if intake is not None and intake.action != "noop_identical":
+            from ..core.persona_state import PersonaStateStore
+            from ..core import store as core_store
+            ps_store = PersonaStateStore(schema_path=self.schema_path)
+            try:
+                core_store.preflight_current_save(
+                    self.run_dir, guest_id, intake.block, ps_store, self.states_dir,
+                )
+            except core_store.CurrentSaveConflictError:
+                self._print(
+                    f"Anfrage von '{guest_id}' nicht angenommen: Speicherziel nicht verfuegbar. "
+                    "Anfrage bleibt OFFEN."
+                )
+                return
         try:
             record = table_admission.accept_request(
                 self.run_dir, table_key=table_key, host_id=self.participant_id, guest_id=guest_id,
@@ -7922,7 +8420,7 @@ class TuiSession:
                 if host_projection is None or host_projection.final_save is None:
                     _write_participant_save_intake(
                         intake, catalog_dir=self.catalog_dir, onboarding_dir=self.onboarding_dir,
-                        participant_id=guest_id, harvest_validator=ZeitrissHarvestValidator(),
+                        participant_id=guest_id, harvest_validator=ZeitrissImportValidator(),
                     )
                     _clear_table_guest_offer(self.run_dir, table_key, guest_id)
                     self._print(
@@ -7949,7 +8447,7 @@ class TuiSession:
             # Annahme).
             _write_participant_save_intake(
                 intake, catalog_dir=self.catalog_dir, onboarding_dir=self.onboarding_dir,
-                participant_id=guest_id, harvest_validator=ZeitrissHarvestValidator(),
+                participant_id=guest_id, harvest_validator=ZeitrissImportValidator(),
             )
             # Dieselben Publikationsschritte wie zuvor
             # (`onboarding.ensure_participant_persona_state` +
@@ -7958,12 +8456,9 @@ class TuiSession:
             # Pfad. Fuer `keep_existing` ist `intake.block` die bestehende
             # (nicht die eingehende) Fassung -- B veroeffentlicht so
             # weiterhin bewusst seinen eigenen Stand als aktiv.
-            from ..core.persona_state import PersonaStateStore
-            ps_store = PersonaStateStore(schema_path=self.schema_path)
             onboarding.ensure_participant_persona_state(
                 ps_store, self.states_dir, guest_id, intake.char_id, intake.block,
             )
-            from ..core import store as core_store
             core_store.publish_current_save(self.run_dir, guest_id, intake.block, ps_store, self.states_dir)
             _clear_table_guest_offer(self.run_dir, table_key, guest_id)
             if intake.action == "adopt_incoming":
@@ -9658,6 +10153,33 @@ class TuiSession:
                     "diesen alten Versuch nicht frei. Kein Katalog-/Current-Write, Vorgang offen."
                 )
                 return
+        ps_store = None
+        if self.run_dir is not None and self.states_dir is not None and self.schema_path is not None:
+            from ..core.persona_state import PersonaStateStore
+            from ..core import store as core_store
+            ps_store = PersonaStateStore(schema_path=self.schema_path)
+            # Noch vor der Annahme pruefen. Ein identischer Retry
+            # schreibt nur den Persona-State, keine neue Version.
+            try:
+                already_current = (
+                    core_store._run_id_or_raise(self.run_dir) is not None
+                    and core_store._json_values_equal(
+                        core_store.load_current_save(
+                            self.run_dir, self.participant_id, ps_store, self.states_dir,
+                        ),
+                        save_block,
+                    )
+                )
+                if already_current:
+                    core_store.preflight_persona_target(self.states_dir, self.participant_id)
+                else:
+                    core_store.preflight_current_save(
+                        self.run_dir, self.participant_id, save_block, ps_store, self.states_dir,
+                    )
+            except (*core_store._PREPARATION_ERRORS, core_store.CurrentSaveUnavailableError):
+                self._print("Gast-Erschaffung angehalten: Speicherziel nicht verfuegbar. Vorgang bleibt offen.")
+                return
+        if operator_id is not None:
             # R4 FIX3 (B2/G4): Stop und verbindliche Annahme ordnen sich an
             # EINER gemeinsamen dauerhaften Entscheidung -- `ensure_valid_
             # grant` oben ist nur ein (bereits gefallenen Entscheid lesender)
@@ -9725,28 +10247,10 @@ class TuiSession:
         ))
         if own_archive_before is None:
             catalog.store_figure_save(self.catalog_dir, self.participant_id, candidate_char_id, save_block)
-        if self.run_dir is not None and self.states_dir is not None and self.schema_path is not None:
-            from ..core.persona_state import PersonaStateStore
-            from ..core import store as core_store
-            ps_store = PersonaStateStore(schema_path=self.schema_path)
+        if ps_store is not None:
             onboarding.ensure_participant_persona_state(
                 ps_store, self.states_dir, self.participant_id, candidate_char_id, save_block,
             )
-            # R4 FIX4 (B3/G4, GUEST-OPERATOR.md §6): idempotenter
-            # Kurzschluss -- `publish_current_save` schreibt IMMER eine
-            # NEUE Version + erhoeht `seq`, unabhaengig vom Inhalt (store.py
-            # kennt keinen Vergleich). Ein identischer Retry DIESER bereits
-            # angenommenen Fassung (z.B. erneuter 'gast-erschaffung-dialog'
-            # auf einen schon `completed`-Stand) darf deshalb KEINEN neuen
-            # Current-/Versionsuebergang erzeugen -- reiner Lesevergleich
-            # (derselbe Current-Leseweg wie jede andere Current-Lektuere)
-            # VOR dem Write: traegt der Current fuer GENAU diese Operation
-            # bereits exakt `save_block`, ist nichts zu publizieren. Die
-            # allgemeine `publish_current_save`-Semantik fuer eine ECHTE
-            # neue Publikation (abweichender Inhalt) bleibt unveraendert.
-            already_current = core_store.load_current_save(
-                self.run_dir, self.participant_id, ps_store, self.states_dir,
-            ) == save_block
             if not already_current:
                 core_store.publish_current_save(
                     self.run_dir, self.participant_id, save_block, ps_store, self.states_dir,
@@ -11279,7 +11783,37 @@ class TuiSession:
         immer `pid` und `io._host_capable` immer `False`
         (`register_guest_terminal`-Vertrag) -- diese Formel ist dort
         bytegleich zum bisherigen Verhalten."""
-        card = io._build_resume_card(participant_id=pid)
+        # ZR3330-Save-Haertung: `saved_
+        # now` kommt vom Aufrufer aus `members_completed` -- fuer einen
+        # registrierten Gast mit EIGENEM privatem Bestand ist das allein
+        # KEIN Beleg, dass `_writeback_registered_guest_saves` die private
+        # Ruecknahme tatsaechlich uebernahm (der private Validator kann sie
+        # -- GENAU wie der Host-Validator bei jeder anderen Ablehnung --
+        # kontrolliert abgelehnt haben, s. dortiger `except ValueError`).
+        # `self._last_private_writeback_rejected` ist das instanzgebundene
+        # Ergebnis des LETZTEN `_writeback_registered_guest_saves`-Aufrufs
+        # auf diesem Host-Objekt -- ein dort gemeldeter, abgelehnter Gast
+        # darf hier NIE als "gespeichert" erscheinen, unabhaengig davon, ob
+        # der Aufrufer selbst (z.B. ein direkter Testpfad ohne den vollen
+        # `_run_table_round`-Orchestrierungsweg) das bereits beruecksichtigt.
+        rejected = pid in getattr(self, "_last_private_writeback_rejected", frozenset())
+        if saved_now and rejected:
+            saved_now = False
+        try:
+            card = io._build_resume_card(participant_id=pid)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeDecodeError, json.JSONDecodeError):
+            # Ein bereits VOR dieser Runde erkennbar defekter privater
+            # Bestand (derselbe Grund, aus dem die private Uebernahme oben
+            # bereits abgelehnt wurde) darf die Kartenanzeige nicht mit
+            # einem ungefangenen Lesefehler abbrechen -- nur fuer einen
+            # bereits abgelehnten Gast an SEINEM EIGENEN Terminal gilt diese
+            # kontrollierte Ersatzanzeige; jeder andere Fall bleibt ein
+            # echter, sichtbarer Fehler.
+            if not rejected or io is self:
+                raise
+            io._print(f"-- Abschlusskarte fuer '{pid}' --")
+            io._print("Privater Bestand gerade nicht lesbar -- aus dieser Runde kein neuer eigener Save.")
+            return
         has_character = card is not None and card.chrononaut_id is not None
         io._print(f"-- Abschlusskarte fuer '{pid}' --")
         # BUG-R1-04 (ZR-ALTAIR-UPDATER-SPIELTEST-NACHZUG-20261118-r3): der
@@ -11297,9 +11831,36 @@ class TuiSession:
             "(Hinweis: Im Terminal musst du dafuer KEINEN neuen Chat oeffnen -- "
             "der naechste Abschnitt laeuft hier im selben Fenster weiter.)"
         )
+        # ZR3330-Save-Haertung (card): `saved_now`
+        # (vom Aufrufer aus `members_completed`) unterscheidet NICHT
+        # zwischen einem regulaeren Abschluss und einer best-effort-
+        # Rettung mit verbleibenden Strukturfehlern (`store.complete_
+        # section(best_effort=True)` -- `members_completed` fuehrt BEIDE
+        # Faelle gleich). Unabhaengige, zusaetzliche Pruefung HIER (reiner
+        # Lesezugriff, `apply_compat_load=False` wie `_build_resume_card`
+        # oben -- kein Reparaturwrite): nur wenn der TATSAECHLICH aktuell
+        # veroeffentlichte Stand dieser Person (auch nach Neustart) beide
+        # v7-Schemas besteht, gilt die Zusage "Gueltiger neuer Spielstand
+        # gespeichert". Ohne auswertbaren Stand (kein `run_dir`/`states_
+        # dir`/`schema_path` konfiguriert, z.B. reine Einheitentests ohne
+        # Laufumgebung) bleibt `is_structurally_invalid` `False` -- die
+        # bisherige Anzeige fuer jeden bestehenden Aufrufer ohne volle
+        # Laufumgebung bleibt dadurch unveraendert.
+        is_structurally_invalid = False
         if saved_now and has_character:
+            from ..domain.zeitriss import save_validation as _save_validation_lib
+            actual_block, _unresolved_now = io._resolve_active_save(pid, None, apply_compat_load=False)
+            if actual_block is not None and not _save_validation_lib.validate_structure(actual_block).valid:
+                is_structurally_invalid = True
+        if saved_now and has_character and not is_structurally_invalid:
             io._print(
                 f"Gueltiger neuer Spielstand gespeichert ({card.last_valid_save_summary or card.chrononaut_id})."
+            )
+        elif saved_now and has_character:
+            io._print(
+                f"Abschnitt mit Einschraenkung gerettet (bestmoeglicher Stand uebernommen, "
+                f"{card.last_valid_save_summary or card.chrononaut_id}) -- kein vollstaendig gueltiger "
+                "Spielstand, Korrektur bleibt offen."
             )
         elif has_character:
             io._print(f"Figur: {card.chrononaut_id} (aus dieser Runde kein neuer eigener Save).")
@@ -12305,6 +12866,14 @@ class TuiSession:
             ProviderQuotaPausedError, quota_pause_is_rate_limited, quota_pause_player_message,
             quota_pause_reset_hint,
         )
+        # ZR3330-Save-Haertung: dieselbe
+        # tatsaechliche Tisch-ID, dieselbe Abschnitts-ID muss wie beim
+        # Abschluss verwendet werden -- EIN Ort fuer den tatsaechlichen Abschnitt
+        # DIESES Aufrufs -- derselbe Wert geht unten sowohl an `run_play_
+        # session` (der tatsaechliche Spielabschnitt) als auch an den
+        # Gast-Rueckschreibkontext (`context=`) UND den Backup-Hook, keine
+        # zweite, potenziell abweichende Ableitung.
+        section_id = f"{table.table_id}-section"
         try:
             # O2 (ZR-BETREIBER-GASTERSCHAFFUNG, design.md §1d): der Daemon-
             # Kontroll-Thread umschliesst GENAU diesen blockierenden Aufruf
@@ -12322,7 +12891,7 @@ class TuiSession:
                     # urspruenglich angefragte `table_id`) -- `create_table_from_
                     # offer_log` kann bei geschlossenem Vorgaenger-Tisch eine
                     # generationsweise hochgezaehlte Kennung zurueckgeben.
-                    lobby, table, gm_transport, controller, f"{table.table_id}-section",
+                    lobby, table, gm_transport, controller, section_id,
                     contexts,
                     self.states_dir, today, ts, COMPLETION_MARKER, ZeitrissHarvestValidator(),
                     ps_store, zeitriss_saves.harvest_from_debrief,
@@ -12451,9 +13020,12 @@ class TuiSession:
             # veroeffentlichten ABSCHLUSS-Save jedes angeschlossenen
             # Gasts in dessen EIGENEN privaten Bestand zurueck (s.
             # `_writeback_registered_guest_saves`-Docstring).
-            self._writeback_registered_guest_saves(outcome.completion.members_completed)
+            self._writeback_registered_guest_saves(
+                outcome.completion.members_completed,
+                context=(table.table_id, section_id, tuple(table.members), dict(table.chrononaut_ids)),
+            )
             backup_result = self._maybe_backup_after_section(
-                lobby, table, f"{table.table_id}-section",
+                lobby, table, section_id,
             )
             self._print_backup_hook_result(backup_result)
         else:

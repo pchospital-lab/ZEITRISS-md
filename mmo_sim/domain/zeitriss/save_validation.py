@@ -212,11 +212,177 @@ def validate_structure(block: dict) -> StructureReport:
     )
 
 
-def validate_binding(block: dict, expected_chrononaut_id: str) -> list:
+def _npc_roster_duplicate_id_errors(block: dict) -> list:
+    """ZR3330-Save-Haertung: zwei `continuity.npc_roster[]`-Zeilen mit
+    derselben `id`:
+    eine einzige, universell eindeutige Rosterzeile pro `id` ist bereits
+    ohne jede Kampagnenkenntnis ein sicheres Invariant ("ohne Duplikate") --
+    anders als eine `active_npc_ids`-Referenz OHNE
+    passende Rosterzeile (moegliche ITI-Hauskanon-Ausnahme, s. `systems/
+    gameflow/speicher-fortsetzung.md` "Diese Kernrollen gelten bereits ohne
+    Save-Eintrag als Hauskanon") bleibt eine Dopplung INNERHALB derselben
+    Liste in JEDEM Fall ein Datenfehler, NIE ein legitimer Spielzustand.
+    Reine Lesehilfe, KEINE Heuristik/Dedupe/Schreibzugriff."""
+    continuity = block.get("continuity")
+    roster = continuity.get("npc_roster") if isinstance(continuity, dict) else None
+    if not isinstance(roster, list):
+        return []
+    seen: set = set()
+    duplicate_ids: list = []
+    invalid_ids: list = []
+    for row in roster:
+        if not isinstance(row, dict):
+            continue
+        row_id = row.get("id")
+        if row_id is None:
+            continue
+        # ZR3330-Save-Haertung: ein
+        # nicht-hashbarer (`list`/`dict`) oder sonst unbrauchbarer (leerer/
+        # nicht-string) `id`-Wert darf `row_id in seen`/`seen.add` NICHT
+        # mit `TypeError` abbrechen lassen -- kontrolliert als eigener
+        # Bindungsfehler melden statt crashen, der Block wird dadurch
+        # sauber abgelehnt (nicht geschrieben), nicht uebernommen.
+        if not isinstance(row_id, str) or not row_id:
+            invalid_ids.append(row_id)
+            continue
+        if row_id in seen and row_id not in duplicate_ids:
+            duplicate_ids.append(row_id)
+        seen.add(row_id)
+    errors = [
+        BindingError(
+            "npc_roster_duplicate_id",
+            f"continuity.npc_roster enthaelt {dup_id!r} mehrfach -- jede id muss genau einer "
+            "Rosterzeile zugeordnet sein.",
+        )
+        for dup_id in duplicate_ids
+    ]
+    errors.extend(
+        BindingError(
+            "npc_roster_invalid_id",
+            f"continuity.npc_roster enthaelt eine Zeile mit ungueltigem id-Wert ({row_id!r}) -- "
+            "id muss eine nichtleere Zeichenkette sein.",
+        )
+        for row_id in invalid_ids
+    )
+    return errors
+
+
+#: ZR3330-Save-Haertung (Quelle `systems/
+#: gameflow/speicher-fortsetzung.md` "Diese Kernrollen gelten bereits ohne
+#: Save-Eintrag als Hauskanon"): feste ITI-Hauskanon-IDs, die OHNE eigene
+#: `npc_roster[]`-Zeile als aktive Feldbegleitung (`active_npc_ids[]`)
+#: zulaessig bleiben -- jeder ANDERE verwaiste Verweis (z.B. eine private
+#: Figur-id ohne Rosterzeile) ist ungueltig.
+HOUSE_CANON_NPC_IDS = frozenset({
+    "ITI-RENIER", "ITI-MIRA", "ITI-LORIAN", "ITI-VARGAS", "ITI-NARELLA",
+    "ITI-HALDEN", "ITI-NOX", "ITI-JUNO", "ITI-CASS",
+})
+
+
+def resolvable_npc_ids(block: object) -> frozenset[str]:
+    """Die vollstaendige Menge der id-Werte, auf die ein
+    `active_npc_ids`-Eintrag gueltig verweisen darf: jede nichtleere
+    `continuity.npc_roster[]`-id PLUS die feste ITI-Hauskanon-Menge
+    (`HOUSE_CANON_NPC_IDS`). Einzige Stelle, die diese Menge bildet -- jede
+    Pruefung, die wissen muss, welche aktive id tatsaechlich auf eine
+    reale Bindung zeigt (hier der Export-/Adoptionsgate-Check, anderswo
+    eine Driftpruefung auf die tatsaechlich gebundene Besetzung), fragt
+    GENAU diese Auflösung ab, statt sie eigenstaendig nachzubauen. Ein
+    strukturell unerwarteter Roster-Container (kein `list`) liefert nur
+    die Hauskanon-Menge, OHNE eine Ausnahme auszuloesen -- die Rosterform
+    selbst wird an anderer Stelle gemeldet, diese Hilfsfunktion darf dabei
+    nicht abstuerzen."""
+    continuity = block.get("continuity") if isinstance(block, dict) else None
+    roster = continuity.get("npc_roster") if isinstance(continuity, dict) else None
+    if not isinstance(roster, list):
+        return HOUSE_CANON_NPC_IDS
+    return HOUSE_CANON_NPC_IDS.union(
+        row["id"] for row in roster
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]
+    )
+
+
+def _npc_roster_orphan_active_id_errors(block: dict) -> list:
+    """ZR3330-Save-Haertung: ein Eintrag in
+    `continuity.active_npc_ids` OHNE passende `continuity.npc_roster`-Zeile
+    ist nur zulaessig, wenn die id eine feste ITI-Hauskanon-id ist
+    (`HOUSE_CANON_NPC_IDS`, s. `resolvable_npc_ids`) -- jeder andere
+    verwaiste Verweis (z.B. eine private Figur-id) ist ungueltig und wird
+    als Bindungsfehler gemeldet. Ein leerer String ist hier KEIN Typfehler
+    (das Schema laesst `type: string` unabhaengig von der Laenge zu) --
+    ohne eigene Rosterzeile und ausserhalb des Hauskanons bleibt er ein
+    ungueltiger Verweis wie jeder andere, statt stillschweigend
+    uebergangen zu werden. Ein strukturell fehlerhafter (nicht-string)
+    Eintrag im rohen Entwurf wird hier uebergangen (eigener Schema-/
+    Typfund an anderer Stelle, kein zweiter redundanter Fehlercode, kein
+    Absturz). NUR fuer den Export-/Adoptionsgate-Aufruf gedacht (s.
+    `validate_binding`s `check_export_gate`) -- NICHT global in der
+    gemeinsamen Pruefung, damit ein beim LADEN eines Altstands eventuell
+    vorhandener verwaister Verweis diesen nicht aussperrt."""
+    continuity = block.get("continuity")
+    if not isinstance(continuity, dict):
+        return []
+    active = continuity.get("active_npc_ids")
+    if not isinstance(active, list):
+        return []
+    known_ids = resolvable_npc_ids(block)
+    errors: list = []
+    for aid in active:
+        if not isinstance(aid, str):
+            continue  # Typfehler sind Sache der Schemapruefung, nicht hier verdoppelt.
+        if aid in known_ids:
+            continue
+        errors.append(BindingError(
+            "npc_roster_orphan_active_id",
+            f"continuity.active_npc_ids verweist auf {aid!r} ohne passende continuity.npc_roster-"
+            "Zeile und ausserhalb der festen ITI-Hauskanon-IDs -- kein gueltiger Verweis.",
+        ))
+    return errors
+
+
+def validate_binding(
+    block: dict, expected_chrononaut_id: str, *,
+    check_export_gate: bool = False, check_npc_roster_integrity: bool = True,
+) -> list:
     """Exakt-1-Figur/Persona/char_id-Bindung (zusaetzlich zur reinen
     Schemapruefung). Prueft NUR Struktur/Zuordnung, AENDERT NICHTS am
-    Block, setzt KEINE Heuristik/Dedupe."""
+    Block, setzt KEINE Heuristik/Dedupe.
+
+    ZR3330-Save-Haertung (additiv): ergaenzt eine einzige enge
+    Pruefung -- doppelte `id`-Werte INNERHALB von `continuity.npc_roster`
+    (s. `_npc_roster_duplicate_id_errors`) -- JEDER bestehende Aufrufer
+    bleibt fuer jeden Block ohne eine solche Dopplung unveraendert.
+
+    ZR3330-Save-Haertung (GLOBALE NEBENWIRKUNG): der neue
+    orphan-Verweis-Check (`_npc_roster_orphan_active_id_errors`) laeuft NUR
+    bei `check_export_gate=True` -- dieser Parameter ist additiv/OPTIONAL
+    (Default `False`, unveraendertes Verhalten fuer JEDEN bestehenden
+    Aufrufer ohne dieses Argument, u.a. den Kompatibilitaets-/Ladeweg
+    `domain.zeitriss.save_compatibility.evaluate_with_wallet_projection`).
+    So sperrt der neue Export-/Adoptionsgate-Check einen beim LADEN bereits
+    gespeicherten Altstand NICHT aus -- nur `policy.ZeitrissHarvestValidator.
+    validate_block` (Export-/Harvest-Gate) und `domain.zeitriss.save_
+    correction.evaluate` (Korrektur-/Adoptionsgate) setzen ihn bewusst.
+
+    ZR3330-Save-Haertung:
+    `check_npc_roster_integrity` (additiv, KEYWORD-ONLY, Default `True` --
+    JEDER bestehende Aufrufer ohne dieses Argument bleibt bytegleich)
+    schaltet BEIDE npc_roster-Zusatzpruefungen (Dopplung UND, zusammen mit
+    `check_export_gate`, Orphan-Verweis) gemeinsam ab. Analoge Begruendung
+    zu `check_export_gate` oben, aber enger: ein bereits VOR Einfuehrung
+    DIESER Pruefungen uebernommener, gepinnter Abschluss-Auftrag (`core.
+    store._resume_and_harvest`, Wiederaufnahme EINER bereits akzeptierten
+    Ernte -- kein neuer Export, keine neue Adoption) darf durch eine SPAETER
+    hinzugefuegte, striktere Regel nicht rueckwirkend unlesbar werden --
+    GENAU das enge Upgrade-Fenster, keine allgemeine Lockerung fuer jeden
+    Ladepfad (nur `policy.ZeitrissHarvestValidator.validate_block_for_
+    resume` setzt `False`, der normale Export-/Adoptionsgate-Weg bleibt
+    unveraendert scharf)."""
     errors: list[BindingError] = []
+    if check_npc_roster_integrity:
+        errors.extend(_npc_roster_duplicate_id_errors(block))
+        if check_export_gate:
+            errors.extend(_npc_roster_orphan_active_id_errors(block))
     if block.get("v") != 7:
         errors.append(BindingError("wrong_version", f"Save-Block hat v={block.get('v')!r}, erwartet 7."))
     n = save_lib.single_character_count(block)
@@ -295,17 +461,30 @@ def validate_parent_lineage(
     )]
 
 
-def validate_save_block(block: dict | None, expected_chrononaut_id: str) -> AcceptanceResult:
+def validate_save_block(
+    block: dict | None, expected_chrononaut_id: str, *,
+    check_export_gate: bool = False, check_npc_roster_integrity: bool = True,
+) -> AcceptanceResult:
     """Einheitlicher Annahmepunkt-Kern (01_AUFTRAG_SAVEGATE.md §B). Liefert
     IMMER einen vollstaendigen `AcceptanceResult`, auch bei `block is None`
     (dann `accepted=False`, Bindungsfehler 'missing_block', leere
-    Strukturpruefung -- es gibt nichts zu schemavalidieren)."""
+    Strukturpruefung -- es gibt nichts zu schemavalidieren).
+
+    `check_export_gate`/`check_npc_roster_integrity` (beide additiv/
+    OPTIONAL, Default `False`/`True` -- unveraendertes Verhalten fuer
+    JEDEN bestehenden Aufrufer ohne diese Argumente) werden 1:1 an
+    `validate_binding` durchgereicht -- s. dort fuer die Begruendung, warum
+    weder der orphan-Verweis- noch der Dopplungs-Check am Resume-Ladepfad
+    eines bereits gepinnten Abschluss-Auftrags greifen."""
     if block is None:
         structure = StructureReport(valid=False, errors=[], total_error_count=0, truncated=False)
         binding = [BindingError("missing_block", "Kein Save-Block vorhanden.")]
         return AcceptanceResult(accepted=False, structure=structure, binding_errors=binding)
     structure = validate_structure(block)
-    binding = validate_binding(block, expected_chrononaut_id)
+    binding = validate_binding(
+        block, expected_chrononaut_id,
+        check_export_gate=check_export_gate, check_npc_roster_integrity=check_npc_roster_integrity,
+    )
     return AcceptanceResult(accepted=(structure.valid and not binding), structure=structure, binding_errors=binding)
 
 

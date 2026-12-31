@@ -182,6 +182,19 @@ def update_state(
     return st
 
 
+def persona_state_write_targets(states_dir: str | Path, pk: str) -> tuple[Path, Path]:
+    """ZR3330-Save-Haertung: Zielableitung mit dem Writer teilen --
+    GENAU die Ziel-/Zwischendateipfade, die `PersonaStateStore.
+    save_state` fuer `pk` tatsaechlich beschreibt (atomar: temp+rename) --
+    EIN Ort fuer diese Ableitung, damit ein Aufrufer (z.B. ein vorab lesender
+    Konfliktcheck VOR dem ersten Write, s. `core/store.py:_resume_and_
+    harvest`) exakt denselben Zielpfad prueft wie der spaetere tatsaechliche
+    Schreibvorgang -- keine zweite, potenziell abweichende Pfadberechnung."""
+    target = Path(states_dir) / f"{pk}.json"
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    return target, tmp
+
+
 class PersonaStateStore:
     """Buendelt Schema-Pfad + optionalen Default-States-Ordner.
 
@@ -229,8 +242,7 @@ class PersonaStateStore:
         self.validate_state(state)
         d = self._resolve_dir(states_dir)
         d.mkdir(parents=True, exist_ok=True)
-        target = d / f"{pk}.json"
-        tmp = target.with_suffix(target.suffix + ".tmp")
+        target, tmp = persona_state_write_targets(d, pk)
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, target)
         return target

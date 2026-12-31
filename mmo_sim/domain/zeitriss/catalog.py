@@ -147,7 +147,9 @@ def load_figure_save(catalog_dir: str | Path, participant_id: str, chrononaut_id
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def find_registration(catalog_dir: str | Path, chrononaut_id: str) -> CatalogEntry | None:
+def find_registration(
+    catalog_dir: str | Path, chrononaut_id: str, *, strict: bool = False,
+) -> CatalogEntry | None:
     """r2-Nacharbeit B2-Fix (04_NAECHSTE_SESSION.md §3, Publikationsnahtstelle
     Neu-Erschaffung): EINZIGE kleine Ergaenzung an diesem Modul fuer den B2-
     Fix -- scant ALLE `catalog__*.json`-Dateien unter `catalog_dir` nach einer
@@ -159,14 +161,28 @@ def find_registration(catalog_dir: str | Path, chrononaut_id: str) -> CatalogEnt
     Lesefunktion. Liefert den ERSTEN Treffer (es gibt bei korrektem Betrieb
     nie mehr als einen) oder `None`."""
     catalog_dir = Path(catalog_dir)
-    if not catalog_dir.is_dir():
-        return None
-    for path in sorted(catalog_dir.glob("catalog__*.json")):
+    # Bei einer automatischen Wiederaufnahme muss die Abwesenheit einer
+    # Registrierung feststehen. glob kann Fehler beim Auflisten verbergen.
+    if strict:
+        if not catalog_dir.exists() and not catalog_dir.is_symlink():
+            return None
+        paths = (p for p in catalog_dir.iterdir() if p.match("catalog__*.json"))
+    else:
+        if not catalog_dir.is_dir():
+            return None
+        paths = catalog_dir.glob("catalog__*.json")
+    for path in sorted(paths):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            if strict:
+                raise
             continue
+        if strict and not isinstance(data.get("entries"), list):
+            raise ValueError("Figurenkatalog ohne gültige Einträge.")
         for e in data.get("entries", []):
+            if strict and (not isinstance(e.get("chrononaut_id"), str) or not e["chrononaut_id"]):
+                raise ValueError("Unklare Figurenkennung im Katalog.")
             if e.get("chrononaut_id") == chrononaut_id:
                 return CatalogEntry(**e)
     return None

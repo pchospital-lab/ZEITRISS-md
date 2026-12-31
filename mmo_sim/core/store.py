@@ -36,8 +36,20 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from . import _section_completion_recovery
+from ._json_values import json_values_equal as _json_values_equal
 from .admission import read_table_decision, try_commit_table_decision
-from .persona_state import PersonaStateStore
+from .persona_state import PersonaStateStore, persona_state_write_targets
+from .persona_state import jsonschema as _jsonschema
+
+#: Fehlertypen, die beim Bilden/Validieren/Serialisieren eines frischen
+#: Folgezustands VOR dem ersten Write entstehen koennen -- ein berechenbarer
+#: Datenfehler an genau diesem einen Mitglied haelt den gesamten Abschnitt
+#: kontrolliert, bevor irgendein Write stattfand (s. `_resume_and_harvest`
+#: PASS 1). Reine Datentypfehler (`update_state`/`json.dumps`) plus, falls
+#: ein echter Validator geladen ist, dessen eigene Fehlerklassen.
+_PREPARATION_ERRORS: tuple[type[Exception], ...] = (TypeError, AttributeError, KeyError, ValueError, OSError)
+if _jsonschema is not None:
+    _PREPARATION_ERRORS += (_jsonschema.ValidationError, _jsonschema.SchemaError)
 
 # K1/K1-Nachzug: additives Current-Save-Ref-Feld im Persona-State — traegt EIN
 # JSON-OBJEKT {"run_id": <str>, "seq": <int>} (nicht eine bare Sequenznummer):
@@ -1398,15 +1410,25 @@ def resolve_gm_session_history_dir(run_dir: str | Path, table_id: str) -> Path:
     return history_dirs[0] if history_dirs else bounded_dir
 
 
-def _member_bound_by_open_order(run_dir: str | Path, chrononaut_id: str) -> bool:
+def _member_bound_by_open_order(
+    run_dir: str | Path, chrononaut_id: str, *, strict: bool = False,
+) -> bool:
     run_dir = Path(run_dir)
     completion_dir = run_dir / "completion"
-    if not completion_dir.exists():
+    if not completion_dir.exists() and not (strict and completion_dir.is_symlink()):
         return False
-    for p in completion_dir.glob("*__plan.json"):
+    # Nur die automatische Erstveröffentlichung braucht einen vollständigen
+    # Negativnachweis. Ein Lesefehler darf dort keine Freigabe ergeben.
+    plans = (
+        (p for p in completion_dir.iterdir() if p.name.endswith("__plan.json"))
+        if strict else completion_dir.glob("*__plan.json")
+    )
+    for p in plans:
         try:
             plan_data = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
+            if strict:
+                raise
             continue
         # REWORK r3 (B): section_id bevorzugt aus dem Payload (s.
         # `_plan_section_id_from_payload_or_filename`), der Read erfolgt
@@ -1415,12 +1437,21 @@ def _member_bound_by_open_order(run_dir: str | Path, chrononaut_id: str) -> bool
         if _completion_final_path_for_read(run_dir, section_id).exists():
             continue
         table_id = plan_data.get("table_id")
+        if strict and (not isinstance(table_id, str) or not table_id):
+            raise ValueError("Offener Abschluss ohne eindeutigen Tisch.")
         if not table_id:
             continue
         try:
             bound_table = Table.load(run_dir, table_id)
         except (OSError, json.JSONDecodeError):
+            if strict:
+                raise
             continue
+        if strict and any(
+            not isinstance(bound_table.chrononaut_ids.get(member), str) or not bound_table.chrononaut_ids[member]
+            for member in bound_table.members
+        ):
+            raise ValueError("Offener Abschluss mit unklarer Figurenbindung.")
         if chrononaut_id in bound_table.chrononaut_ids.values():
             return True
     return False
@@ -1745,17 +1776,68 @@ def find_bound_active_open_plan_table(
     return None
 
 
+def write_target_available(path: Path, *, replace: bool = False) -> bool:
+    """Prüft die für den seriellen Schreiber erforderlichen Rechte, ohne zu schreiben.
+
+    Eine schon vorhandene Tempdatei behält beim Umbenennen ihren Modus.
+    Die Veröffentlichung muss anschließend auch gelesen werden können.
+    Beim Ersetzen des Ziels selbst sind dagegen die Verzeichnisrechte maßgeblich.
+    """
+    try:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            return False
+        if not replace and path.is_file():
+            return os.access(path, os.R_OK | os.W_OK)
+        parent = path.parent
+        while not parent.exists() and parent.parent != parent:
+            if parent.is_symlink():
+                return False
+            parent = parent.parent
+        return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
 def _current_save_versions_dir(current_saves_dir: Path, persona_key: str) -> Path:
     return current_saves_dir / f"{persona_key}__versions"
+
+
+def _latest_version_number(versions_dir: Path) -> int | None:
+    """Nur ein fehlender oder nachweislich leerer Bestand hat keine Nummer.
+
+    glob kann Zugriffsfehler verschlucken. Bei unklarer Aufzählung müssen
+    Vorbereitung und Schreiber anhalten, damit keine Version ersetzt wird.
+    """
+    try:
+        entries = os.scandir(versions_dir)
+    except FileNotFoundError:
+        if versions_dir.is_symlink():
+            raise
+        return None
+    with entries:
+        if not os.access(versions_dir, os.X_OK):
+            raise PermissionError(f"Versionsverzeichnis nicht durchsuchbar: {versions_dir}")
+        stems = (Path(entry.name).stem for entry in entries if entry.name.endswith(".json"))
+        return max((int(stem) for stem in stems if stem.isdigit()), default=None)
+
+
+def _next_current_save_version_seq(versions_dir: Path) -> int:
+    return (_latest_version_number(versions_dir) or 0) + 1
+
+
+def _current_save_version_tmp_path(versions_dir: Path, seq: int) -> Path:
+    return versions_dir / f".{seq:04d}.json.tmp"
 
 
 def _write_current_save_version(current_saves_dir: Path, persona_key: str, block: dict) -> Path:
     versions_dir = _current_save_versions_dir(current_saves_dir, persona_key)
     versions_dir.mkdir(exist_ok=True)
-    existing = [int(p.stem) for p in versions_dir.glob("*.json") if p.stem.isdigit()]
-    seq = (max(existing) + 1) if existing else 1
+    seq = _next_current_save_version_seq(versions_dir)
     version_path = versions_dir / f"{seq:04d}.json"
-    tmp_path = versions_dir / f".{seq:04d}.json.tmp"
+    # Auch ein unerwartet belegtes Ziel darf nie als neue Version dienen.
+    if version_path.exists() or version_path.is_symlink():
+        raise FileExistsError(version_path)
+    tmp_path = _current_save_version_tmp_path(versions_dir, seq)
     tmp_path.write_text(json.dumps(block, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_path.replace(version_path)
     return version_path
@@ -1771,12 +1853,9 @@ def _newest_current_save_version(current_saves_dir: Path, persona_key: str) -> "
     in `publish_current_save` (Unterbrechung zwischen Versionsdatei und
     State-Zeiger)."""
     versions_dir = _current_save_versions_dir(current_saves_dir, persona_key)
-    if not versions_dir.is_dir():
+    seq = _latest_version_number(versions_dir)
+    if seq is None:
         return None
-    existing = sorted(int(p.stem) for p in versions_dir.glob("*.json") if p.stem.isdigit())
-    if not existing:
-        return None
-    seq = existing[-1]
     try:
         block = json.loads((versions_dir / f"{seq:04d}.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -2058,7 +2137,7 @@ def _persona_state_or_raise(
     Auswahl einer Ersatzfassung aus den vorhandenen Versionsdateien."""
     state_path = Path(states_dir) / f"{persona_key}.json"
     try:
-        return persona_state_store.load_state(persona_key, states_dir=states_dir)
+        state = persona_state_store.load_state(persona_key, states_dir=states_dir)
     except FileNotFoundError as e:
         if state_path.exists():
             raise CurrentSaveUnavailableError(
@@ -2073,11 +2152,23 @@ def _persona_state_or_raise(
                 "ungeklaerte Autoritaet (kein Onboarding-/Katalogfallback)."
             ) from e
         return None
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise CurrentSaveUnavailableError(
             f"Persona-State fuer {persona_key!r} unter {state_path} ist gerade nicht "
             f"lesbar/parsebar: {e}"
         ) from e
+    # Eine strukturell unerwartete Form (z.B. ein JSON-Array statt eines
+    # Objekts) ist weder ein Lese- noch ein Parsefehler -- ohne diese
+    # Pruefung erreicht sie den Aufrufer als rohen Attributzugriffsfehler
+    # auf einer fremden Form, statt als dieselbe kontrollierte Sperre wie
+    # jeder andere Persona-State-Defekt hier.
+    if not isinstance(state, dict):
+        raise CurrentSaveUnavailableError(
+            f"Persona-State fuer {persona_key!r} unter {state_path} hat keine erwartete "
+            "Objektform -- kontrolliert als gerade nicht verfuegbar behandelt, kein "
+            "Attributzugriff auf eine fremde Form."
+        )
+    return state
 
 
 def _run_id_or_raise(run_dir: str | Path) -> str | None:
@@ -2182,7 +2273,7 @@ def _current_save_version_path_or_raise(
 
 def load_current_save_or_raise(
     run_dir: str | Path, persona_key: str, persona_state_store: PersonaStateStore,
-    states_dir: str | Path | None = None,
+    states_dir: str | Path | None = None, *, raw_bytes_sink: dict | None = None,
 ) -> dict | None:
     """Wie `load_current_save`, unterscheidet aber 'noch keine Fassung
     vorhanden' (weiterhin `None`) von 'bekannte Fassung gerade nicht lesbar'
@@ -2198,7 +2289,20 @@ def load_current_save_or_raise(
     `load_current_save` -- ein gewoehnlicher Fehler an Persona-State ODER
     run_id einer bekannten Autoritaet erreicht dadurch ebenfalls diesen
     `CurrentSaveUnavailableError`-Pfad, nicht nur ein Fehler an der zuletzt
-    referenzierten Versionsdatei."""
+    referenzierten Versionsdatei.
+
+    ZR3330-Save-Haertung: genau einen
+    Rohpuffer fuer Hash, Dekodierung, Validierung und Uebernahme
+    verwenden. `raw_bytes_sink` ist additiv und OPTIONAL (Default `None`
+    -- jeder bestehende Aufrufer bleibt bytegleich unveraendert, da er
+    diesen Parameter nicht angibt). Wird ein leeres `dict` uebergeben,
+    traegt diese Funktion dort NACH einer erfolgreichen Dekodierung GENAU
+    die rohen Bytes ein (`raw_bytes_sink["raw_bytes"]`), aus denen diese
+    EINE Lesung dekodiert wurde -- ein Aufrufer, der zusaetzlich zum
+    dekodierten Save-Objekt auch dessen Hash pruefen will (z.B. `ui/tui.py:
+    _writeback_registered_guest_saves`, Guard-Bindung), liest die
+    Versionsdatei dafuer NICHT ein zweites Mal separat (kein TOCTOU-Fenster
+    zwischen zwei getrennten Lesungen derselben Datei)."""
     run_dir = Path(run_dir)
     if states_dir is None:
         states_dir = run_dir.parent / "states"
@@ -2206,12 +2310,35 @@ def load_current_save_or_raise(
     if version_path is None:
         return None
     try:
-        return json.loads(version_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+        # ZR3330-Save-Haertung: der Wechsel auf `read_bytes()`
+        # fuer JEDEN Aufrufer umging fuenf bestehende Fehlerinjektionen bei
+        # `Path.read_text` (`test_i4_current_readpaths.py`) -- diese Injek-
+        # tionen treffen den bisherigen strikten Leseweg, nicht `read_bytes`.
+        # Nur der Gastpfad (`raw_bytes_sink is not None`, s. Docstring oben)
+        # braucht die rohen Bytes fuer die EINE gemeinsame Hashpruefung; JEDER
+        # andere Aufrufer bleibt beim bisherigen `read_text`-Vertrag im
+        # SELBEN try-Block (derselbe Fehlervertrag, keine zusaetzliche
+        # Lesung nur zum Ausloesen eines Tests).
+        if raw_bytes_sink is None:
+            raw = None
+            decoded = json.loads(version_path.read_text(encoding="utf-8"))
+        else:
+            raw = version_path.read_bytes()
+            decoded = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        # ZR3330-Save-Haertung (`guest.bad_utf8`): `UnicodeDecodeError` (ungueltige Bytes an
+        # genau diesem Pfad) fehlte bisher im Fangbereich -- erreichte
+        # ungefangen bis zum Aufrufer (`ui/tui.py:_writeback_registered_
+        # guest_saves`) und brach dort die Verarbeitung JEDES weiteren
+        # registrierten Gasts ab, statt wie jeder andere Lesefehler dieser
+        # Funktion als `CurrentSaveUnavailableError` kontrolliert zu halten.
         raise CurrentSaveUnavailableError(
             f"Current-Save-Ref fuer {persona_key!r} verweist auf {version_path}, die gerade nicht "
             f"lesbar/parsebar ist: {e}"
         ) from e
+    if raw_bytes_sink is not None:
+        raw_bytes_sink["raw_bytes"] = raw
+    return decoded
 
 
 def current_save_ref_snapshot(
@@ -2402,6 +2529,7 @@ def _validate_harvest(
     table: Table, harvest: dict[str, dict], states_dir: str | Path,
     harvest_validator: HarvestValidator, persona_state_store: PersonaStateStore,
     *, best_effort_pks: frozenset[str] = frozenset(), run_dir: str | Path | None = None,
+    section_id: str | None = None, prefer_resume_validation: bool = False,
 ) -> tuple[list[str], dict[str, dict], set[str]]:
     """A1/A27: alle Domaenenregeln (v7/char-id/Ein-Figur o.ae.) leben
     ausschliesslich in `harvest_validator` — dieser Kern ruft nur die zwei
@@ -2423,13 +2551,24 @@ def _validate_harvest(
     missing: list[str] = []
     identity_states: dict[str, dict] = {}
     best_effort_applied: set[str] = set()
+    # ZR3330-Save-Haertung:
+    # `prefer_resume_validation` (additiv, Default `False` -- JEDER
+    # bestehende Aufrufer bleibt bytegleich) laesst `_resume_and_harvest`
+    # (Wiederaufnahme eines bereits GEPINNTEN Abschluss-Auftrags, KEIN
+    # neuer Export/keine neue Adoption) bevorzugt die optionale, duck-typed
+    # `validate_block_for_resume` nutzen -- faellt der Validator diese
+    # Methode nicht an, bleibt `validate_block` unveraendert die Quelle
+    # (Rueckwaertskompatibilitaet fuer jeden Validator ohne diese Methode).
+    block_validator = harvest_validator.validate_block
+    if prefer_resume_validation:
+        block_validator = getattr(harvest_validator, "validate_block_for_resume", block_validator)
     for pk in table.members:
         expected_id = table.chrononaut_ids[pk]
         blk = harvest.get(pk)
         if blk is None:
             missing.append(pk)
             continue
-        if not harvest_validator.validate_block(blk, expected_id):
+        if not block_validator(blk, expected_id):
             if pk not in best_effort_pks:
                 missing.append(pk)
                 continue
@@ -2467,6 +2606,25 @@ def _validate_harvest(
                 if not lineage_check(blk, own_current_block, own_state_reliable=own_state_reliable):
                     missing.append(pk)
                     continue
+            # ZR3330-Save-Haertung: zusaetzliche, OPTIONALE (duck-typed) Pruefung -- NUR
+            # aktiv mit `run_dir` UND `section_id` (die Resume-Revalidierung
+            # eines bereits gepinnten Plans gibt wie `validate_lineage` oben
+            # KEINS von beiden mit) UND wenn `harvest_validator` die
+            # optionale Methode traegt. Ein schema-/bindungs-valider Block,
+            # der eine fuer DIESE Figur/Section bereits terminal GEHALTENE
+            # Korrektur (z.B. `structural_cap_overflow_silent_trace_loss`)
+            # unveraendert wiederholt, darf NICHT allein deshalb als
+            # regulaerer FRISCHER Abschluss durchgehen, weil er -- anders
+            # als beim Korrekturpfad -- schema-valide eintraf (z.B. innerhalb
+            # des Rosterzeilen-Caps liegt): die fehlende Spur bleibt
+            # prüfbar, auch wenn der Entwurf nur umsortiert ist.
+            if run_dir is not None and section_id is not None:
+                recurrence_check = getattr(harvest_validator, "validate_not_recurring_rejected_hold", None)
+                if recurrence_check is not None and not recurrence_check(
+                    blk, run_dir=run_dir, table_id=table.table_id, section_id=section_id, char_id=expected_id,
+                ):
+                    missing.append(pk)
+                    continue
         identity_states[pk] = state
     return missing, identity_states, best_effort_applied
 
@@ -2475,6 +2633,7 @@ def _completion_guard_is_consistent(
     run_dir: Path, guard_path: Path, *, table_id: str, section_id: str,
     persona_key: str, chrononaut_id: str,
     published_ref: dict | None = None, plan_entry: dict | None = None,
+    known_version_bytes: bytes | None = None,
 ) -> bool:
     """REWORK r4 (Finding 2, Prioritaet 1 -- SIBYLLE-Falscherfolg): eine
     vorhandene Guard-Datei darf einen Write NUR ueberspringen (`_resume_and_
@@ -2575,12 +2734,38 @@ def _completion_guard_is_consistent(
     if not isinstance(save_path, str) or not isinstance(current_save_path, str) or not isinstance(save_sha256, str):
         return False
     try:
-        version_bytes = (run_dir / save_path).read_bytes()
-        (run_dir / current_save_path).stat()
+        # ZR3330-Save-Haertung: genau EIN
+        # Puffer fuer Hash/Dekodierung/Validierung/Uebernahme -- keine
+        # zweite ungeschuetzte Lesung. Ein Aufrufer, der die Versions-
+        # datei fuer DIESE Pruefung bereits SELBST gelesen hat (der private
+        # Gast-Rueckschreibpfad, s. `ui/tui.py:_confirmed_guest_save_
+        # identity`), uebergibt genau diesen Puffer -- ein zweiter,
+        # unabhaengiger Plattenzugriff auf dieselbe Datei entfiele sonst
+        # genau das Zeitfenster, das der bereits bestehende Einzelpuffer-
+        # Vertrag schliessen soll (`between_reads`). Jeder andere
+        # Aufrufer (kein `known_version_bytes`) bleibt bytegleich.
+        version_bytes = known_version_bytes if known_version_bytes is not None else (run_dir / save_path).read_bytes()
+        current_bytes = (run_dir / current_save_path).read_bytes()
     except OSError:
         return False
     actual_sha256 = hashlib.sha256(version_bytes).hexdigest()
     if actual_sha256 != save_sha256:
+        return False
+    try:
+        actual_save = json.loads(version_bytes.decode("utf-8"))
+        direct_save = json.loads(current_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not _json_values_equal(direct_save, actual_save):
+        # Auch im Ueberspringpfad muss die bestehende Zuordnung
+        # vollstaendig geprueft werden --
+        # die bisherige Pruefung bestaetigte fuer `current_save_path` nur
+        # dessen EXISTENZ (`.stat()`), nie seinen INHALT -- ein nachtraeglich
+        # verfaelschter direkter Spiegel (z.B. `cut_bad_first`) bestand den
+        # Guard damit trotzdem, obwohl `load_current_save` genau diese
+        # Datei liest. Der direkte Spiegel MUSS inhaltlich der kanonischen
+        # Version entsprechen, sonst ist der Guard KEIN Beleg fuer einen
+        # tatsaechlich konsistenten Stand.
         return False
     if plan_entry is not None and published_ref is None:
         # NACHZUG r3 (F1-Rest): Resume-Kontext (plan_entry uebergeben), aber
@@ -2619,11 +2804,7 @@ def _completion_guard_is_consistent(
         if save_path != expected_save_path or current_save_path != expected_current_save_path:
             return False
     if plan_entry is not None:
-        try:
-            actual_save = json.loads(version_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return False
-        if plan_entry.get("save") != actual_save:
+        if not _json_values_equal(plan_entry.get("save"), actual_save):
             return False
     return True
 
@@ -2648,6 +2829,42 @@ def _resume_and_harvest(
     run_dir = lobby.run_dir
     members_plan: dict[str, dict] = plan_data.get("members", {})
 
+    # ZR3330-Save-Haertung: die Form des Containers muss vor der
+    # Iteration geprueft werden (`members_null`): ein insgesamt null-/
+    # nicht-dict-foermiger `members`-Container (statt nur eines einzelnen
+    # Eintrags, s. `bad_entry` unten) warf bisher bereits bei `.items()`
+    # einen ungefangenen `AttributeError`, VOR jeder weiteren Pruefung.
+    # Derselbe kontrollierte HOLD VOR jedem Schreibzugriff.
+    if not isinstance(members_plan, dict):
+        return CompletionResult(
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=(
+                f"gepinnter Plan fuer {section_id!r} hat einen strukturell ungueltigen "
+                "'members'-Container (kein Objekt) -- Abschnitt bleibt haltend (kein "
+                "Teilschreibvorgang, kein Final, kein Versand)."
+            ),
+        )
+
+    # ZR3330-Save-Haertung: die Mitgliedsform muss vor der Nutzung
+    # geprueft werden (`bad_entry`): ein null-/nicht-
+    # dict-foermiger Mitgliedseintrag (z.B. extern beschaedigter Plan) warf
+    # unten (`entry.get("save")`) bisher einen ungefangenen `AttributeError`
+    # -- derselbe kontrollierte HOLD VOR jedem Schreibzugriff wie jeder
+    # andere strukturelle Plandefekt hier (kein Teilschreibvorgang, kein
+    # Final, kein Versand).
+    for _bad_pk, _bad_entry in members_plan.items():
+        if not isinstance(_bad_entry, dict):
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"gepinnter Plan fuer {section_id!r} hat einen strukturell ungueltigen "
+                    f"Mitgliedseintrag fuer {_bad_pk!r} -- Abschnitt bleibt haltend (kein "
+                    "Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+
     pinned_harvest = {pk: entry.get("save") for pk, entry in members_plan.items()}
     # R4-STARTFRESH (Owner-Vertrag): ein bereits GEPINNTER Plan ist eine
     # committete Entscheidung (s. Funktionsdocstring oben/`complete_section`s
@@ -2658,12 +2875,54 @@ def _resume_and_harvest(
     # beim naechsten Prozess faelschlich wieder `missing`). Rein aus dem
     # bereits persistierten Plan abgeleitet -- KEIN neuer Parameter hier,
     # KEIN Vertrauen auf einen (ggf. gar nicht mitgegebenen) Aufrufer-Flag.
+    # ZR3330-Save-Haertung: echte boolesche Werte muessen erhalten
+    # bleiben (`orphan_string`): `entry.get("best_effort")`
+    # allein ist eine Wahrheitswertpruefung -- ein beliebiger nicht-leerer
+    # String (z.B. der Text `"false"`) ist in Python WAHR und aktivierte den
+    # Bypass bisher genauso wie ein echtes `True`. Nur das echte boolesche
+    # `True` (die bisher erlaubte Ausnahme) zaehlt als best-effort-Markierung.
     best_effort_pks = frozenset(
-        pk for pk, entry in members_plan.items() if isinstance(entry, dict) and entry.get("best_effort")
+        pk for pk, entry in members_plan.items() if isinstance(entry, dict) and entry.get("best_effort") is True
+    )
+    # ZR3330-Save-Haertung: prefer_resume_
+    # validation=True gilt derzeit schon vor Veroeffentlichungsnachweis --
+    # das ist der Fehler. VORHER wurde die nachsichtige `validate_block_
+    # for_resume` fuer JEDEN Resume bedingungslos verwendet, auch fuer den
+    # ALLERERSTEN Schreibversuch eines frisch gepinnten Plans (kein Mitglied
+    # hat bis hierher je eine konsistente Guard-Datei gesehen) -- ein
+    # heute unzulaessiger Stand (verwaister/doppelter Roster-Verweis) kam
+    # dadurch trotzdem zur regulaeren Veroeffentlichung. Die Kompatibilitaets-
+    # ausnahme gilt jetzt NUR noch, wenn JEDES Mitglied bereits VOR diesem
+    # Aufruf eine tatsaechlich konsistente Guard-Datei traegt (Person/Figur/
+    # Tisch/Abschnitt/Live-Referenz/Version/Hash/Guard/Planinhalt passen
+    # zusammen, `_completion_guard_is_consistent` -- dieselbe Pruefung wie
+    # im Schreibloop unten) -- also eine lueckenlos belegte VOLLSTAENDIGE
+    # fruehere Veroeffentlichung, kein blosses Vorhandensein irgendeiner
+    # Datei. Fehlt dieser Nachweis fuer auch nur EIN Mitglied, validiert
+    # `_validate_harvest` wieder scharf (`validate_block`) -- ein heute
+    # invalider Kandidat landet dann VOR jedem Schreibzugriff in `missing`
+    # und haelt (kein Teilerfolg, kein neuer Guard/Final, kein Versand).
+    try:
+        live_refs_before_write = current_save_ref_snapshot(table, persona_state_store, states_dir)
+    except (OSError, ValueError, AttributeError) as exc:
+        return CompletionResult(
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=f"Persona-Referenzen unlesbar ({type(exc).__name__}). Abschnitt bleibt offen.",
+        )
+    all_members_already_published = bool(table.members) and all(
+        guard_paths[pk].exists()
+        and pk in members_plan
+        and _completion_guard_is_consistent(
+            run_dir, guard_paths[pk], table_id=table.table_id, section_id=section_id,
+            persona_key=pk, chrononaut_id=table.chrononaut_ids[pk],
+            published_ref=live_refs_before_write.get(pk), plan_entry=members_plan[pk],
+        )
+        for pk in table.members
     )
     missing, identity_states, _best_effort_applied = _validate_harvest(
         table, pinned_harvest, states_dir, harvest_validator, persona_state_store,
-        best_effort_pks=best_effort_pks,
+        best_effort_pks=best_effort_pks, prefer_resume_validation=all_members_already_published,
     )
     if missing:
         return CompletionResult(
@@ -2673,9 +2932,27 @@ def _resume_and_harvest(
         )
 
     current_saves_dir = run_dir / "current_saves"
-    current_saves_dir.mkdir(exist_ok=True)
 
-    written_any = False
+    # ZR3330-Save-Haertung (`conflict_
+    # last`/`guard_last`): VORHER wurde dieser Schreibloop IN EINEM einzigen
+    # Durchlauf je Mitglied gelesen UND sofort geschrieben -- ein erst beim
+    # ZWEITEN/LETZTEN Mitglied erkannter Konflikt (bad_guard/ungueltige
+    # Sequenzform/fremde Vorgaengergeneration) fuehrte zu insgesamt
+    # `success=False`, hatte dabei aber fuer JEDES zuvor in DIESEM Durchlauf
+    # bereits verarbeitete Mitglied unwiderruflich Current/Version/Persona-
+    # State/Guard geschrieben (Teilveroeffentlichung) -- genau der verbotene
+    # "Konflikt WAEHREND des Schreibens". PASS 1 prueft
+    # jetzt REIN LESEND (kein einziger Schreibzugriff) ALLE Mitglieder vorab
+    # auf GENAU dieselben drei Konfliktarten; nur wenn KEIN Mitglied
+    # konfliktet, startet PASS 2 ueberhaupt einen Schreibzugriff -- ein vorher
+    # erkennbarer Konflikt hinterlaesst dadurch `written=False` fuer ALLE
+    # Mitglieder (keine Teilveroeffentlichung, keine verlorene Sperre, kein
+    # erneuter Versand). `identity_states`/`members_plan`/`pinned_harvest`
+    # sind bereits VOR diesem Loop (oben, `_validate_harvest`) einmalig
+    # gelesen/gebunden und aendern sich durch PASS 2s Schreibzugriffe NICHT
+    # rueckwirkend -- beide Paesse sehen dieselben Werte, keine Race zwischen
+    # Klassifikation und Schreibzugriff innerhalb DIESES Aufrufs.
+    plans: dict[str, tuple[str, object]] = {}
     for pk in table.members:
         cid = table.chrononaut_ids[pk]
         guard_path = guard_paths[pk]
@@ -2686,6 +2963,7 @@ def _resume_and_harvest(
                 published_ref=identity_states[pk].get(_CURRENT_SAVE_REF_FIELD),
                 plan_entry=members_plan[pk],
             ):
+                plans[pk] = ("skip", None)
                 continue
             # REWORK r4 (Finding 2): eine vorhandene, aber unlesbare/leere/
             # widerspruechliche/fremd gebundene Guard-Datei ist KEIN Beleg
@@ -2697,7 +2975,7 @@ def _resume_and_harvest(
             # `missing=[]` loest KEINE teure GM-Nachforderung aus), kein
             # Ueberschreiben eines evtl. echten neueren Standes.
             return CompletionResult(
-                success=False, already_completed=False, written=written_any,
+                success=False, already_completed=False, written=False,
                 members_completed=[], missing=[],
                 reason=(
                     f"vorhandene Abschluss-Guard-Datei fuer {pk!r} (chrononaut_id={cid!r}, "
@@ -2708,9 +2986,52 @@ def _resume_and_harvest(
                 ),
             )
 
-        round_no = members_plan[pk]["round_no"]
         blk = pinned_harvest[pk]
-
+        # ZR3330-Save-Haertung (`missing_round`): `round_no` wird unten in PASS 2 fuer JEDES nicht
+        # uebersprungene Mitglied gelesen (`members_plan[pk]["round_no"]`,
+        # auch im "catchup"-Zweig, obwohl dort ungenutzt) -- OHNE vorab-
+        # Pruefung fuehrte ein fehlendes Feld bei einem SPAETEREN Mitglied
+        # zu einem `KeyError` erst WAEHREND PASS 2, NACHDEM fuer ein
+        # fruiheres Mitglied bereits geschrieben wurde (genau die verbotene
+        # Teilveroeffentlichung). Dieselbe vorab-lesende
+        # Pruefung wie der Konfliktabgleich unten -- ein strukturell
+        # unvollstaendiger Plan haelt VOR jedem Schreibzugriff, fuer ALLE
+        # Mitglieder.
+        if "round_no" not in members_plan[pk]:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"gepinnter Plan fuer {section_id!r} hat kein 'round_no' fuer {pk!r} -- "
+                    "strukturell unvollstaendiger Plan, Abschnitt bleibt haltend (kein "
+                    "Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        # ZR3330-Save-Haertung (`null_round`/`false_round`): die blosse Anwesenheitspruefung oben
+        # liess JEDEN vorhandenen Wert durch -- `None` erreichte PASS 2 erst
+        # dort als ungefangener `TypeError` (`persona_state.update_state`s
+        # `round_no <= rounds_played`, NACHDEM fuer ein frueheres Mitglied
+        # bereits geschrieben wurde) und `False` (als `bool`-Unterklasse von
+        # `int` von `<=` klaglos akzeptiert, `False <= 0` ist wahr) wurde
+        # als "Runde bereits verarbeitet" fehlgedeutet -- ein erfolgreiches
+        # Final bei unveraendertem Rundenzaehler 0. Derselbe Vertrag wie
+        # der strikte Leader weiter oben (echter `int`, kein `bool`, keine
+        # Bruchzahl, kein `None`) wird jetzt VORAB, fuer ALLE Mitglieder, in
+        # DIESEM lesenden Durchlauf erzwungen -- kein Teilwrite, bevor
+        # PASS 2 ueberhaupt startet.
+        round_no_value = members_plan[pk]["round_no"]
+        if not isinstance(round_no_value, int) or isinstance(round_no_value, bool):
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"gepinnter Plan fuer {section_id!r} hat fuer {pk!r} ein 'round_no' mit "
+                    f"ungueltiger Form ({round_no_value!r}, Typ {type(round_no_value).__name__}) -- "
+                    "weder `bool` noch `None` noch Bruchzahl ist eine zulaessige ganzzahlige "
+                    "Folgerunde. Abschnitt bleibt haltend (kein Teilschreibvorgang, kein Final, "
+                    "kein Versand)."
+                ),
+            )
         expected_prev_ref = members_plan[pk].get("expected_prev_ref")
         actual_prev_ref = identity_states[pk].get(_CURRENT_SAVE_REF_FIELD)
         # NACHZUG r5 (01_REVIEW.md "float_no_guard"): `expected_prev_ref !=
@@ -2731,7 +3052,7 @@ def _resume_and_harvest(
             actual_prev_seq = actual_prev_ref.get("seq")
             if not isinstance(actual_prev_seq, int) or isinstance(actual_prev_seq, bool):
                 return CompletionResult(
-                    success=False, already_completed=False, written=written_any,
+                    success=False, already_completed=False, written=False,
                     members_completed=[], missing=[],
                     reason=(
                         f"veroeffentlichte Vorgaengergeneration fuer {pk!r} hat eine ungueltige "
@@ -2741,9 +3062,9 @@ def _resume_and_harvest(
                 )
         if expected_prev_ref != actual_prev_ref:
             referenced = load_current_save(run_dir, pk, persona_state_store, states_dir=states_dir)
-            if referenced != blk:
+            if not _json_values_equal(referenced, blk):
                 return CompletionResult(
-                    success=False, already_completed=False, written=written_any,
+                    success=False, already_completed=False, written=False,
                     members_completed=[], missing=[],
                     reason=(
                         f"Abschluss-Auftrag fuer {section_id!r} erwartet fuer {pk!r} eine andere "
@@ -2751,7 +3072,288 @@ def _resume_and_harvest(
                         f"(kein Ueberschreiben einer neueren Generation)."
                     ),
                 )
-            version_path = _current_save_versions_dir(current_saves_dir, pk) / f"{int(actual_prev_ref['seq']):04d}.json"
+            # ZR3330-Save-Haertung (`catchup_missing_direct`): `load_current_save` oben liest
+            # AUSSCHLIESSLICH die versionierte Datei -- der "catchup"-
+            # Schreibzweig in PASS 2 schreibt NUR die Guard-Datei und
+            # verweist darin blind auf die direkte `current_saves/<pk>.
+            # json`, OHNE sie selbst zu pruefen oder neu zu schreiben. Fehlt
+            # diese direkte Datei (z.B. nach einem Teilausfall zwischen
+            # Version und Direktdatei), wuerde der Guard auf eine nicht
+            # existierende Datei zeigen -- dieselbe vorab-lesende Pruefung
+            # wie jeder andere Konflikt hier: fehlt die fuer Final noetige
+            # Konsistenz, haelt der GESAMTE Abschnitt VOR jedem Schreibzugriff
+            # (kein Teilschreibvorgang, kein Final, kein Versand). Keine
+            # Behauptung vollstaendiger Atomaritaet fuer spaetere Laufzeit-/
+            # Hardwareausfaelle -- nur dieser EINE, vorab sichtbare Defekt.
+            direct_catchup_path = current_saves_dir / f"{pk}.json"
+            if not direct_catchup_path.is_file():
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"fuer {pk!r} existiert die versionierte Vorgaengergeneration, aber die "
+                        f"direkte 'current_saves/{pk}.json' fehlt -- kein Beleg fuer einen "
+                        "konsistenten Nachholstand. Abschnitt bleibt haltend (kein "
+                        "Teilschreibvorgang, kein Final, kein Versand)."
+                    ),
+                )
+            # ZR3330-Save-Haertung (`catchup_invalid`): die Pruefung oben verlangte bisher NUR,
+            # dass die direkte Datei EXISTIERT -- ihr INHALT wurde nie gegen
+            # die bereits bestaetigte versionierte Generation (`referenced`/
+            # `blk`, s. oben) abgeglichen. Eine direkte Datei mit abweichendem
+            # (z.B. strukturell invalidem `[]`) Inhalt bestand diese reine
+            # Existenzpruefung trotzdem -- PASS 2 schrieb dafuer NUR die
+            # Guard-Datei und liess sie blind auf die inhaltlich abweichende
+            # Direktdatei zeigen. Derselbe Inhaltsabgleich wie direkt oberhalb
+            # (`referenced != blk`) gilt jetzt auch fuer die DIREKTE Datei --
+            # bei Abweichung (oder unlesbarem/invalidem Inhalt) haelt der
+            # GESAMTE Abschnitt, bevor PASS 2 ueberhaupt den Guard schreibt.
+            try:
+                direct_content = json.loads(direct_catchup_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                direct_content = None
+            if not _json_values_equal(direct_content, blk):
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"fuer {pk!r} weicht der Inhalt der direkten 'current_saves/{pk}.json' "
+                        "von der bestaetigten versionierten Vorgaengergeneration ab -- kein Beleg "
+                        "fuer einen konsistenten Nachholstand. Abschnitt bleibt haltend (kein "
+                        "Teilschreibvorgang, kein Final, kein Versand)."
+                    ),
+                )
+            if not write_target_available(guard_path):
+                return CompletionResult(
+                    success=False, already_completed=False, written=False, members_completed=[], missing=[],
+                    reason=f"Abschlussbeleg für {pk!r} nicht schreibbar.",
+                )
+            plans[pk] = ("catchup", actual_prev_ref)
+            continue
+        # ZR3330-Save-Haertung (`direct_dir`/`versions_file`): PASS 2 schreibt fuer einen frischen
+        # Abschluss zuerst die DIREKTE Datei (`direct_path.write_text`) und
+        # danach eine neue Versionsdatei unterhalb von `<pk>__versions/`
+        # (`versions_dir.mkdir(exist_ok=True)`) -- belegt ein VERZEICHNIS
+        # bereits GENAU den direkten Dateipfad oder eine DATEI bereits GENAU
+        # den Versionsverzeichnis-Pfad, wirft der jeweilige Schreibzugriff
+        # eine ungefangene `IsADirectoryError`/`FileExistsError`, NACHDEM
+        # fuer ein frueheres Mitglied in DIESEM Durchlauf bereits geschrieben
+        # wurde. Dieselbe vorab-lesende Pfadtyppruefung wie jeder andere
+        # Konflikt hier: ein belegter, FALSCH typisierter Pfad haelt den
+        # GESAMTEN Abschnitt VOR jedem Schreibzugriff.
+        fresh_direct_path = current_saves_dir / f"{pk}.json"
+        fresh_versions_dir = _current_save_versions_dir(current_saves_dir, pk)
+        if fresh_direct_path.exists() and not fresh_direct_path.is_file():
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"fuer {pk!r} ist der direkte Speicherpfad 'current_saves/{pk}.json' durch "
+                    "ein Verzeichnis (oder einen sonstigen Nicht-Datei-Eintrag) belegt -- kein "
+                    "Schreibzugriff moeglich. Abschnitt bleibt haltend (kein Teilschreibvorgang, "
+                    "kein Final, kein Versand)."
+                ),
+            )
+        if fresh_versions_dir.exists() and not fresh_versions_dir.is_dir():
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"fuer {pk!r} ist der Versionsverzeichnis-Pfad 'current_saves/{pk}__versions' "
+                    "durch eine Datei (oder einen sonstigen Nicht-Verzeichnis-Eintrag) belegt -- "
+                    "kein Schreibzugriff moeglich. Abschnitt bleibt haltend (kein "
+                    "Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        # ZR3330-Save-Haertung (`tmp_dir`): `_write_current_save_version`s temporaeres Schreibziel
+        # (`.{seq:04d}.json.tmp`) wurde bisher NIE vorab geprueft -- ein
+        # bereits EXISTIERENDES Verzeichnis genau dort (statt einer Datei)
+        # erreichte die Veroeffentlichung erst als ungefangene
+        # `IsADirectoryError` WAEHREND PASS 2, ggf. NACHDEM fuer ein
+        # frueheres Mitglied bereits geschrieben wurde. Derselbe vorab
+        # berechnete Zielpfad (`_next_current_save_version_seq`, dieselbe
+        # Funktion wie der tatsaechliche Schreibvorgang -- keine zweite
+        # Sequenzermittlung) wird hier rein lesend auf einen Typkonflikt
+        # geprueft.
+        # Dieselbe Sequenzermittlung wie der tatsaechliche Writer (`_write_
+        # current_save_version`), hier rein lesend VOR jedem Write berechnet
+        # -- unveraendert, solange zwischen dieser Klassifikation und PASS 2
+        # fuer `pk` kein weiterer Prozess in denselben Ordner schreibt
+        # (serialisierter Schreiber, s. Modulvertrag oben).
+        try:
+            fresh_seq = _next_current_save_version_seq(fresh_versions_dir)
+        except (ValueError, OSError) as exc:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=f"Versionsfolge fuer {pk!r} nicht bestimmbar ({type(exc).__name__}).",
+            )
+        if fresh_versions_dir.is_dir():
+            fresh_tmp_path = _current_save_version_tmp_path(fresh_versions_dir, fresh_seq)
+            if fresh_tmp_path.exists() and not fresh_tmp_path.is_file():
+                return CompletionResult(
+                    success=False, already_completed=False, written=False,
+                    members_completed=[], missing=[],
+                    reason=(
+                        f"fuer {pk!r} ist das temporaere Schreibziel der naechsten Versionsdatei "
+                        "durch ein Verzeichnis (oder einen sonstigen Nicht-Datei-Eintrag) belegt -- "
+                        "kein Schreibzugriff moeglich. Abschnitt bleibt haltend (kein "
+                        "Teilschreibvorgang, kein Final, kein Versand)."
+                    ),
+                )
+        # ZR3330-Save-Haertung (`state_tmp`):
+        # `persona_state_store.save_state` schreibt fuer diesen frischen
+        # Abschluss anschliessend atomar nach GENAU dem Ziel-/Zwischenpfad,
+        # den `persona_state_write_targets` liefert (dieselbe Ableitung wie
+        # der Writer selbst, kein zweiter Berechnungsweg) -- ein bereits
+        # EXISTIERENDES Verzeichnis genau dort erreichte die Veroeffent-
+        # lichung bisher erst als ungefangene `IsADirectoryError` WAEHREND
+        # PASS 2, ggf. NACHDEM fuer ein frueheres Mitglied bereits
+        # geschrieben wurde. Derselbe vorab-lesende Typkonflikt-Check wie
+        # jeder andere Zielpfad hier.
+        fresh_state_target, fresh_state_tmp = persona_state_write_targets(states_dir, pk)
+        if fresh_state_target.exists() and not fresh_state_target.is_file():
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"fuer {pk!r} ist der Persona-Zielpfad 'states/{pk}.json' durch ein "
+                    "Verzeichnis (oder einen sonstigen Nicht-Datei-Eintrag) belegt -- kein "
+                    "Schreibzugriff moeglich. Abschnitt bleibt haltend (kein Teilschreibvorgang, "
+                    "kein Final, kein Versand)."
+                ),
+            )
+        if fresh_state_tmp.exists() and not fresh_state_tmp.is_file():
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"fuer {pk!r} ist das temporaere Persona-Schreibziel 'states/{pk}.json.tmp' "
+                    "durch ein Verzeichnis (oder einen sonstigen Nicht-Datei-Eintrag) belegt -- "
+                    "kein Schreibzugriff moeglich. Abschnitt bleibt haltend (kein "
+                    "Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        # ZR3330-Save-Haertung (`history_null`):
+        # `persona_state.update_state` haengt die neue Rundenerzeugung ueber
+        # `st.setdefault("round_history", {})` an -- ist der Schluessel
+        # bereits mit einem NICHT-dict-foermigen Wert (z.B. JSON `null`)
+        # vorhanden, liefert `setdefault` genau diesen Wert zurueck
+        # (kein Ersatz, der Schluessel existiert ja schon) und der folgende
+        # Zuweisungszugriff wirft `TypeError`, bisher erst WAEHREND PASS 2.
+        # Dieselbe Containerform-Pruefung VOR jedem Schreibzugriff wie jeder
+        # andere strukturelle Defekt hier.
+        existing_round_history = identity_states[pk].get("round_history")
+        if "round_history" in identity_states[pk] and not isinstance(existing_round_history, dict):
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"persona state fuer {pk!r} hat ein strukturell ungueltiges 'round_history' "
+                    "(kein Objekt) -- Abschnitt bleibt haltend (kein Teilschreibvorgang, kein "
+                    "Final, kein Versand)."
+                ),
+            )
+        # ZR3330-Save-Haertung (`counter_null`):
+        # `identity_states[pk].get("rounds_played", 0) + 1` unten nahm bisher
+        # JEDEN vorhandenen Wert ungeprueft an -- ein nicht-numerischer Wert
+        # (z.B. JSON `null`) wirft dort `TypeError`, bisher ungefangen
+        # waehrend dieser rein lesenden Vorab-Pruefung (betrifft also bereits
+        # VOR PASS 2 kein weiteres Mitglied). Derselbe strikte
+        # Zaehlervertrag wie ueberall hier: echter `int`, kein `bool`.
+        existing_rounds_played = identity_states[pk].get("rounds_played", 0)
+        if not isinstance(existing_rounds_played, int) or isinstance(existing_rounds_played, bool):
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"persona state fuer {pk!r} hat ein 'rounds_played' mit ungueltiger Form "
+                    f"({existing_rounds_played!r}) -- Abschnitt bleibt haltend (kein "
+                    "Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        # ZR3330-Save-Haertung: bei frischer
+        # Veroeffentlichung muss die Planrunde der individuellen Folgerunde
+        # aus der Planerzeugung entsprechen. Die Typpruefung oben liess
+        # JEDEN ganzzahligen Wert durch, auch einen, der mit der tatsaechlich
+        # individuellen naechsten Runde dieses Mitglieds (zum Pinnzeitpunkt
+        # GENAU `rounds_played + 1`, s. `complete_section`s Plan-Erzeugung)
+        # NICHT uebereinstimmt -- ein gepinnter, aber nachtraeglich auf einen
+        # falschen Wert verschobener/zurueckgesetzter/uebersprungener
+        # Rundenzaehler wurde dadurch trotzdem frisch veroeffentlicht. Dieser
+        # Vergleich gilt NUR fuer den FRISCHEN Zweig (ein `catchup`-Mitglied
+        # hat seinen Rundenzaehler bereits in einem frueheren Versuch
+        # uebernommen -- `persona_state.update_state` wird fuer ihn hier gar
+        # nicht erneut aufgerufen, s. PASS 2 unten).
+        expected_round_no = identity_states[pk].get("rounds_played", 0) + 1
+        if round_no_value != expected_round_no:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"gepinnter Plan fuer {section_id!r} hat fuer {pk!r} eine Planrunde "
+                    f"({round_no_value!r}) ungleich der individuellen Folgerunde zum Pinnzeitpunkt "
+                    f"({expected_round_no!r}) -- kein Sprung/Ueberspringen/Zurueckfallen. Abschnitt "
+                    "bleibt haltend (kein Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        # Alle frischen Mitglieder vor der ersten Publikation prüfen.
+        fresh_tmp_path = _current_save_version_tmp_path(fresh_versions_dir, fresh_seq)
+        fresh_version = fresh_versions_dir / f"{fresh_seq:04d}.json"
+        if not (
+            all(write_target_available(p) for p in (fresh_direct_path, fresh_tmp_path, fresh_state_tmp, guard_path))
+            and write_target_available(fresh_state_target, replace=True)
+            and write_target_available(fresh_version, replace=True)
+        ):
+            return CompletionResult(
+                success=False, already_completed=False, written=False, members_completed=[], missing=[],
+                reason=f"Schreibziel für {pk!r} nicht verfügbar. Abschnitt bleibt offen.",
+            )
+        # Den echten Folgezustand samt gueltigem Veroeffentlichungsverweis
+        # bereits HIER (vor dem ersten Write fuer IRGENDEIN Mitglied) mit
+        # den vorhandenen Methoden bilden, validieren und auf
+        # Serialisierbarkeit pruefen -- ein fachlicher oder struktureller
+        # Defekt an genau diesem Zustand (z.B. ein bereits vorher
+        # fehlerhaftes Feld, das erst durch die Validierung sichtbar wird)
+        # haelt den GESAMTEN Abschnitt, BEVOR fuer ein frueheres Mitglied in
+        # PASS 2 bereits geschrieben wurde. PASS 2 verwendet GENAU diesen
+        # bereits gepruefeten Zustand erneut, statt ihn ein zweites Mal zu
+        # bilden.
+        try:
+            fresh_state = persona_state_store.update_state(
+                identity_states[pk], round_no=round_no_value,
+                kernereignis=f"Abschnitt {section_id} am Tisch {table.table_id} abgeschlossen.",
+                now=today, datum=today, mission=section_id,
+            )
+            fresh_state[_CURRENT_SAVE_REF_FIELD] = {"run_id": lobby.run_id, "seq": fresh_seq}
+            persona_state_store.validate_state(fresh_state)
+            # JSON kann einzelne Surrogate als Escape enthalten, die ein
+            # UTF-8-Writer ablehnen muss. Beide Dokumente vorab kodieren.
+            json.dumps(fresh_state, ensure_ascii=False, indent=2).encode("utf-8")
+            json.dumps(blk, ensure_ascii=False, indent=2).encode("utf-8")
+        except _PREPARATION_ERRORS as exc:
+            return CompletionResult(
+                success=False, already_completed=False, written=False,
+                members_completed=[], missing=[],
+                reason=(
+                    f"Folgezustand fuer {pk!r} ist strukturell ungueltig ({type(exc).__name__}: {exc}) -- "
+                    "Abschnitt bleibt haltend (kein Teilschreibvorgang, kein Final, kein Versand)."
+                ),
+            )
+        plans[pk] = ("fresh", fresh_state)
+
+    current_saves_dir.mkdir(exist_ok=True)
+    written_any = False
+    for pk in table.members:
+        kind, payload = plans[pk]
+        if kind == "skip":
+            continue
+        cid = table.chrononaut_ids[pk]
+        guard_path = guard_paths[pk]
+        blk = pinned_harvest[pk]
+        if kind == "catchup":
+            catchup_prev_ref = payload
+            version_path = _current_save_versions_dir(current_saves_dir, pk) / f"{int(catchup_prev_ref['seq']):04d}.json"
             save_sha256 = hashlib.sha256(version_path.read_bytes()).hexdigest()
             direct_path = current_saves_dir / f"{pk}.json"
             guard_path.write_text(
@@ -2771,15 +3373,11 @@ def _resume_and_harvest(
         direct_path.write_text(json.dumps(blk, ensure_ascii=False, indent=2), encoding="utf-8")
         version_path = _write_current_save_version(current_saves_dir, pk, blk)
         save_sha256 = hashlib.sha256(version_path.read_bytes()).hexdigest()
-        new_seq = int(version_path.stem)
 
-        state = persona_state_store.update_state(
-            identity_states[pk], round_no=round_no,
-            kernereignis=f"Abschnitt {section_id} am Tisch {table.table_id} abgeschlossen.",
-            now=today, datum=today, mission=section_id,
-        )
-        state[_CURRENT_SAVE_REF_FIELD] = {"run_id": _run_id(run_dir), "seq": new_seq}
-        persona_state_store.save_state(pk, state, states_dir=states_dir)
+        # Bereits in PASS 1 gebildeter, validierter Folgezustand (s. dort) --
+        # keine zweite Bildung hier, dieselben Werte wie der vorab gepruefte
+        # Zustand.
+        persona_state_store.save_state(pk, payload, states_dir=states_dir)
 
         guard_path.write_text(
             json.dumps({
@@ -3037,9 +3635,13 @@ def finalize_section_after_reflection(
                 )
     for pk in table.members:
         lobby.release_chrononaut(table.chrononaut_ids[pk], table.table_id)
+    # ZR3330-Save-Haertung: derselbe
+    # Vertrag wie `_resume_and_harvest`s `best_effort_pks` gilt hier: nur ein echtes
+    # boolesches `True` zaehlt als best-effort-Markierung, kein beliebiger
+    # truthy-Wert (z.B. ein nicht-leerer String).
     best_effort_members = [
         pk for pk, entry in (plan_data.get("members") or {}).items()
-        if isinstance(entry, dict) and entry.get("best_effort")
+        if isinstance(entry, dict) and entry.get("best_effort") is True
     ]
     final_payload: dict = {
         "section_id": section_id, "table_id": table.table_id,
@@ -3138,6 +3740,7 @@ def complete_section(
     harvested_saves: dict[str, dict], states_dir: str | Path, today: str,
     harvest_validator: HarvestValidator, persona_state_store: PersonaStateStore,
     *, prev_ref_override: dict[str, dict | None] | None = None, best_effort: bool = False,
+    best_effort_pks: frozenset[str] | None = None,
 ) -> CompletionResult:
     """Wertet eine Save-Ernte fuer `section_id` aus. Ablauf/Idempotenz-Logik
     IDENTISCH zu P1 `rooms.complete_section` — Domaenenwissen (v7/char-id) ist
@@ -3163,6 +3766,17 @@ def complete_section(
     tolerieren. KEIN Fake-DONE: ein Mitglied, das AUCH mit Bypass noch
     `missing` bleibt (z.B. `validate_identity` scheitert), haelt den
     gesamten Abschluss unveraendert `success=False`.
+
+    ZR3330-Save-Haertung: `best_effort_pks`
+    (additiv/OPTIONAL, Default `None`) grenzt den Bypass auf GENAU diese
+    Mitglieder ein -- VORHER erfasste `best_effort=True` IMMER ALLE
+    `table.members`, auch solche, fuer die der Aufrufer gar KEINE eigene
+    Rettung/Vetting vorgenommen hatte (ein ANDERES, weiterhin gehaltenes
+    Mitglied mit einem ungeprueften/abgelehnten Kandidaten rutschte dadurch
+    ueber den Bypass eines GANZ ANDEREN Mitglieds unbemerkt mit durch). Ist
+    `best_effort_pks` gesetzt, hat es Vorrang vor der blanket `table.members`-
+    Ableitung; JEDER bestehende Aufrufer OHNE dieses Keyword (`None`) bleibt
+    bytegleich (blanket `table.members`, wenn `best_effort=True`).
 
     R12-AUTORECOVERY (additiv, KEYWORD-ONLY, Default `None` -- alle
     bestehenden Aufrufer unveraendert): `prev_ref_override` wirkt NUR auf dem
@@ -3362,9 +3976,23 @@ def complete_section(
         if cached_block is not None:
             harvested_saves[pk] = cached_block
 
+    effective_best_effort_pks = (
+        frozenset(best_effort_pks) if best_effort_pks is not None
+        else (frozenset(table.members) if best_effort else frozenset())
+    )
+    # Vor dem Schreiben einer Teilmenge in den Cache zuerst alle prüfen.
+    try:
+        for pk in table.members:
+            json.dumps(harvested_saves.get(pk), ensure_ascii=False).encode("utf-8")
+    except (ValueError, TypeError) as exc:
+        return CompletionResult(
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=f"Save nicht serialisierbar ({type(exc).__name__}).",
+        )
     missing, identity_states, best_effort_applied = _validate_harvest(
         table, harvested_saves, states_dir, harvest_validator, persona_state_store,
-        best_effort_pks=frozenset(table.members) if best_effort else frozenset(), run_dir=run_dir,
+        best_effort_pks=effective_best_effort_pks, run_dir=run_dir, section_id=section_id,
     )
     if missing:
         # J4-ROOTFIX: jedes NICHT-missing Mitglied hat `_validate_harvest`
@@ -3467,6 +4095,16 @@ def complete_section(
     # beschaedigter Entscheid ('unknown') bindet fail-safe NICHT. Deckt alle
     # Wege (runtime-Gate, save_correction-Direktaufrufe, frischer Prozess)
     # durabel ab, da der Entscheid auf Platte liegt.
+    # Vor der dauerhaften Entscheidung das exakte UTF-8-Dokument bilden.
+    try:
+        plan_text = json.dumps(plan_data, ensure_ascii=False, indent=2)
+        plan_text.encode("utf-8")
+    except (ValueError, TypeError) as exc:
+        return CompletionResult(
+            success=False, already_completed=False, written=False,
+            members_completed=[], missing=[],
+            reason=f"Abschlussplan nicht serialisierbar ({type(exc).__name__}).",
+        )
     commit_won, decision = try_commit_table_decision(
         run_dir, table.table_id, "plan_committed", section_id=section_id,
     )
@@ -3479,7 +4117,7 @@ def complete_section(
                 f"verloren, Slot={decision.get('decision')!r})."
             ),
         )
-    plan_path.write_text(json.dumps(plan_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    plan_path.write_text(plan_text, encoding="utf-8")
     # J4-ROOTFIX: ab hier ist der gepinnte Plan die alleinige Autoritaet
     # fuer `section_id` (s. `plan_path.exists()`-Zweig oben) -- der
     # Lese-Cache oben wird fuer diese `section_id` nie wieder gelesen,
@@ -3516,6 +4154,82 @@ def return_to_lobby(lobby: Lobby, table: Table) -> None:
 # zweiter Publikationsweg, D5-Grenze "erweitern, nicht neu bauen"). ─────────
 
 
+def _direct_save_path(run_dir: Path, persona_key: str) -> Path:
+    return run_dir / "current_saves" / f"{persona_key}.json"
+
+
+def _reusable_save_seq(current_saves_dir: Path, persona_key: str, block: dict) -> int | None:
+    newest = _newest_current_save_version(current_saves_dir, persona_key)
+    return newest[0] if newest is not None and _json_values_equal(newest[1], block) else None
+
+
+class CurrentSaveConflictError(ValueError):
+    """Vor der Veröffentlichung festgestellter Konflikt im Speicherbereich."""
+
+
+def preflight_persona_target(states_dir: str | Path, persona_key: str) -> None:
+    target, tmp = persona_state_write_targets(Path(states_dir), persona_key)
+    if not (write_target_available(target, replace=True) and write_target_available(tmp)):
+        raise CurrentSaveConflictError("Persona-Ziel nicht verfügbar.")
+
+
+def preflight_current_save(
+    run_dir: str | Path, persona_key: str, block: dict,
+    persona_state_store: PersonaStateStore, states_dir: str | Path,
+    *, state: dict | None = None,
+) -> None:
+    """Prüft vor Änderungen am Katalog, Onboarding oder an der Persona.
+
+    Auch ein Erstimport ohne bisherige Persona ist zulässig. Der Writer prüft
+    vor seinem ersten Write zusätzlich den tatsächlich vorliegenden Zustand.
+    """
+    try:
+        preflight_persona_target(states_dir, persona_key)
+        json.dumps(block, ensure_ascii=False).encode("utf-8")
+        if state is None and (Path(states_dir) / f"{persona_key}.json").exists():
+            state = persona_state_store.load_state(persona_key, states_dir=states_dir)
+        check_current_save_targets(Path(run_dir), persona_key, block, state, persona_state_store)
+    except CurrentSaveConflictError:
+        raise
+    except (*_PREPARATION_ERRORS, CurrentSaveUnavailableError) as exc:
+        raise CurrentSaveConflictError("Spielstand kann nicht sicher veröffentlicht werden.") from exc
+
+
+def check_current_save_targets(
+    run_dir: Path, persona_key: str, block: dict, state: dict | None, state_store: PersonaStateStore,
+) -> None:
+    """Prüft Direktdatei, tatsächlich benötigte Version und den künftigen Verweis."""
+    direct = _direct_save_path(run_dir, persona_key)
+    if not write_target_available(direct):
+        raise ValueError("Direktdatei nicht schreibbar.")
+    run_file = _run_id_path(run_dir)
+    if run_file.is_symlink() or (run_file.exists() and not run_file.is_file()):
+        raise ValueError("Ungültiges Ziel für die Speicherkennung.")
+    run_id = _run_id_or_raise(run_dir)
+    if run_id is None:
+        if not write_target_available(run_file):
+            raise ValueError("Speicherkennung kann nicht angelegt werden.")
+    seq = _reusable_save_seq(direct.parent, persona_key, block)
+    if seq is None:
+        versions = _current_save_versions_dir(direct.parent, persona_key)
+        seq = _next_current_save_version_seq(versions)
+        if not (
+            write_target_available(_current_save_version_tmp_path(versions, seq))
+            and write_target_available(versions / f"{seq:04d}.json", replace=True)
+        ):
+            raise ValueError("Versionsziel nicht schreibbar.")
+    # Nur eine bestehende Kennung kann ungültige Unicode-Werte enthalten.
+    # Bei Erstanlage erzeugt der Writer seine ASCII-Kennung selbst.
+    if run_id is not None:
+        run_id.encode("utf-8")
+    if state is not None:
+        final_state = dict(state)
+        if run_id is not None:
+            final_state[_CURRENT_SAVE_REF_FIELD] = {"run_id": run_id, "seq": seq}
+        state_store.validate_state(final_state)
+        json.dumps(final_state, ensure_ascii=False).encode("utf-8")
+
+
 def publish_current_save(
     run_dir: str | Path, persona_key: str, block: dict,
     persona_state_store: PersonaStateStore, states_dir: str | Path,
@@ -3526,9 +4240,12 @@ def publish_current_save(
     Setzt voraus, dass fuer `persona_key` bereits ein gueltiger Persona-State
     existiert (s. `domain.zeitriss.onboarding.ensure_participant_persona_state`)."""
     run_dir = Path(run_dir)
-    current_saves_dir = run_dir / "current_saves"
+    state = persona_state_store.load_state(persona_key, states_dir=states_dir)
+    preflight_current_save(run_dir, persona_key, block, persona_state_store, states_dir, state=state)
+    new_seq = _reusable_save_seq(run_dir / "current_saves", persona_key, block)
+    direct_path = _direct_save_path(run_dir, persona_key)
+    current_saves_dir = direct_path.parent
     current_saves_dir.mkdir(parents=True, exist_ok=True)
-    direct_path = current_saves_dir / f"{persona_key}.json"
     direct_path.write_text(json.dumps(block, ensure_ascii=False, indent=2), encoding="utf-8")
     # R5 B (ZR-BETREIBER-GASTERSCHAFFUNG-20261105-R5, 01_NACHZUG.md §3,
     # GUEST-OPERATOR.md §4, STATIC-CROSSCHECK (a)): idempotente Wiederaufnahme
@@ -3544,13 +4261,9 @@ def publish_current_save(
     # vorhandene Version gesetzt. Bei abweichendem Inhalt (echte neue
     # Publikation, z.B. Import eines anderen Stands) bleibt die bisherige
     # Semantik unveraendert: neue Version + erhoehtes seq.
-    newest = _newest_current_save_version(current_saves_dir, persona_key)
-    if newest is not None and newest[1] == block:
-        new_seq = newest[0]
-    else:
+    if new_seq is None:
         version_path = _write_current_save_version(current_saves_dir, persona_key, block)
         new_seq = int(version_path.stem)
-    state = persona_state_store.load_state(persona_key, states_dir=states_dir)
     state[_CURRENT_SAVE_REF_FIELD] = {"run_id": _run_id(run_dir), "seq": new_seq}
     persona_state_store.save_state(persona_key, state, states_dir=states_dir)
 
@@ -3589,7 +4302,9 @@ def locked_table_id(run_dir: str | Path, chrononaut_id: str) -> str | None:
     return _read_locks(Path(run_dir)).get(chrononaut_id)
 
 
-def chrononaut_open_completion_order(run_dir: str | Path, chrononaut_id: str) -> bool:
+def chrononaut_open_completion_order(
+    run_dir: str | Path, chrononaut_id: str, *, strict: bool = False,
+) -> bool:
     """D1/A1 (K3): echte Pruefung auf einen offenen (noch nicht
     finalisierten) Abschluss-Auftrag, der diese Chrononaut-ID bindet."""
-    return _member_bound_by_open_order(run_dir, chrononaut_id)
+    return _member_bound_by_open_order(run_dir, chrononaut_id, strict=strict)
